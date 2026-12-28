@@ -96,6 +96,9 @@ start() {
 EOF
 chmod +x /etc/init.d/openbox-ramrestore
 /etc/init.d/openbox-ramrestore enable
+if [ "$RESTORE_ONLY" = "1" ]; then
+  /etc/init.d/openbox-ramrestore start || fail "从本地包恢复失败"
+fi
 
 if [ "$RESTORE_ONLY" = "0" ]; then
   log "完成。面板地址: http://<路由器IP>:3036"
