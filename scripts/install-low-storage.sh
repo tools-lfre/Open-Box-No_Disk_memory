@@ -68,6 +68,8 @@ if [ "$RESTORE_ONLY" = "0" ]; then
   log "获取自有镜像的补丁版安装脚本..."
   fetch "https://raw.githubusercontent.com/$REPO/main/scripts/install.sh" /tmp/open-box-install.sh || fail "获取安装脚本失败"
   sh -n /tmp/open-box-install.sh || fail "安装脚本语法异常"
+  grep -q 'OPENBOX_INSTALL_VERSION="${OPENBOX_INSTALL_VERSION:-v0.1.526}"' /tmp/open-box-install.sh \
+    || fail "安装脚本版本锁定不是 v0.1.526(可能命中 CDN 旧缓存),请直连 raw.githubusercontent.com 重试"
 
   log "开始离线包安装(运行目录在 /tmp,不占用 /overlay)..."
   OPENBOX_TMPDIR=/tmp OPENBOX_HW_WARN_WAIT=0 \
