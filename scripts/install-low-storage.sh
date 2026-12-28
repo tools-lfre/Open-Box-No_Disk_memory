@@ -18,28 +18,33 @@ RESTORE_ONLY=0
 log() { echo "[open-box-low] $*"; }
 fail() { echo "[open-box-low] 错误: $*" >&2; exit 1; }
 
-# 空间预检:v0.1.301 arm64 解压 166.7MB(含 93.8MB Node 运行时),需 /tmp 约 170MB+
+# 空间与内存预检:v0.1.301 arm64 解压 166.7MB(含 93.8MB Node 运行时),放 /tmp(tmpfs) 直接吃 RAM
 _tmp_kb=$(df -Pk /tmp 2>/dev/null | awk 'END{print $4}')
 _ov_kb=$(df -Pk /overlay 2>/dev/null | awk 'END{print $4}')
+_mem_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null | head -n 1)
 case "$_tmp_kb" in ''|*[!0-9]*) _tmp_kb=0 ;; esac
 case "$_ov_kb" in ''|*[!0-9]*) _ov_kb=0 ;; esac
+case "$_mem_kb" in ''|*[!0-9]*) _mem_kb=0 ;; esac
 [ "$_tmp_kb" -ge 175000 ] || fail "/tmp 可用约 $(($_tmp_kb / 1024))MB,v0.1.301 流式解压需约 170MB,空间不足。"
 [ "$_ov_kb" -ge 6000 ] || fail "/overlay 可用约 $(($_ov_kb / 1024))MB,持久配置需至少 6MB。"
+_min_mem="${OPENBOX_LOW_MIN_MEM:-140000}"
+[ "$_mem_kb" -ge "$_min_mem" ] || fail "可用内存约 $(($_mem_kb / 1024))MB:/tmp 是内存盘,写入 166.7MB 会直接消耗 RAM,需至少 $(($_min_mem / 1024))MB 可用内存。v0.1.301(Node 版)在本机内存不足,无法运行;可改用 v0.1.526 slim 版(Go 面板,解压约 76MB),或为设备增加内存/swap。"
 
 fetch() {
   _url="$1"; _out="$2"
-  if [ -n "$MIRROR" ]; then
-    curl -fsSL --retry 2 --connect-timeout 15 -o "$_out" "$MIRROR/$_url" 2>/dev/null && return 0
+  if [ -n "$MIRROR" ] && curl -fsSL --retry 2 --connect-timeout 15 -o "$_out" "$MIRROR/$_url" 2>/dev/null; then
+    return 0
   fi
   curl -fsSL --retry 2 --connect-timeout 15 -o "$_out" "$_url"
 }
 
+# 流式下载禁止 --retry:重试会把整份tar.gz再次拼进管道,导致tar报错且SHA256必然不匹配
 stream_url() {
   _url="$1"
-  if [ -n "$MIRROR" ]; then
-    curl -fsSL --retry 2 --connect-timeout 15 "$MIRROR/$_url" && return 0
+  if [ -n "$MIRROR" ] && curl -fsSL --connect-timeout 15 "$MIRROR/$_url"; then
+    return 0
   fi
-  curl -fsSL --retry 2 --connect-timeout 15 "$_url"
+  curl -fsSL --connect-timeout 15 "$_url"
 }
 
 mkdir -p "$PERSIST_DIR/data" "$RUN_DIR"
@@ -47,7 +52,10 @@ mkdir -p "$PERSIST_DIR/data" "$RUN_DIR"
 if [ -L /opt/open-box ]; then
   :
 elif [ -d /opt/open-box ]; then
-  rmdir /opt/open-box 2>/dev/null || fail "/opt/open-box 非空,请先检查残留"
+  if ! rmdir /opt/open-box 2>/dev/null; then
+    log "检测到 /opt/open-box 非空(应为之前失败安装残留),移至 /tmp/.open-box-old.$$"
+    mv /opt/open-box "/tmp/.open-box-old.$$" 2>/dev/null || fail "/opt/open-box 非空且无法移走,请手动检查残留"
+  fi
 fi
 [ -e /opt/open-box ] || ln -s "$RUN_DIR" /opt/open-box
 
