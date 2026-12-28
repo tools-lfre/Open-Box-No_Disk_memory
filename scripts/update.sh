@@ -54,8 +54,10 @@ set -eu
 # uhttpd / rpcd 读到,LuCI 的 status.js 曾因此变成 600 而 403(GitHub #103 #106 #110)
 umask 022
 
-# 本地定制:可用 OPENBOX_REPO=owner/repo 指向其它镜像仓库
-REPO="${OPENBOX_REPO:-tools-lfre/Open-Box}"
+# 本地定制:默认使用自有镜像仓库(用户指定锁定 v0.1.301),可用 OPENBOX_REPO=owner/repo 覆盖
+REPO="${OPENBOX_REPO:-tools-lfre/Open-Box-No_Disk_memory}"
+# 本地定制:默认锁定 v0.1.301,不跟随 Latest;设 OPENBOX_INSTALL_VERSION=auto 解锁
+OPENBOX_INSTALL_VERSION="${OPENBOX_INSTALL_VERSION:-v0.1.301}"
 INSTALL_ROOT="/opt/open-box"
 # 获取最新升级脚本早于主流程，也需要内置镜像列表，必须先初始化。
 BUILTIN_MIRRORS="
@@ -2177,9 +2179,9 @@ check_installed() {
   if [ ! -d "$INSTALL_ROOT" ] || [ ! -f "$INSTALL_ROOT/meta.json" ]; then
     # 同上:给能直接照抄的命令,别只说"请使用 install.sh"
     die "未检测到现有 Open-Box 安装($INSTALL_ROOT)。首次安装请复制下面这条命令运行:
-  curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box-No_Disk_memory/main/scripts/install.sh | sh
 如 GitHub 无法直连,可走镜像:
-  curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/install.sh | sh
+  curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/tools-lfre/Open-Box-No_Disk_memory/main/scripts/install.sh | sh
 "
   fi
 }
@@ -3431,7 +3433,7 @@ fi
 # 仅修改本机部署脚本/页面,不改动二进制与法律文件(LICENSE 第 2 条允许)。
 openbox_mirror_fixup() {
   _omf_old="liandu2024/Open-Box"
-  _omf_new="${OPENBOX_REPO:-tools-lfre/Open-Box}"
+  _omf_new="${OPENBOX_REPO:-tools-lfre/Open-Box-No_Disk_memory}"
   [ "$_omf_new" = "$_omf_old" ] && return 0
   _omf_files="
     update.sh
