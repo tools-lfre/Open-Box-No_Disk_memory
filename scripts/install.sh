@@ -27,11 +27,11 @@ set -eu
 # uhttpd / rpcd 读到,LuCI 的 status.js 曾因此变成 600 而 403(GitHub #103 #106 #110)
 umask 022
 
-# 本地定制:可用 OPENBOX_REPO=owner/repo 指向其它镜像仓库
-REPO="${OPENBOX_REPO:-tools-lfre/Open-Box}"
-# 本地定制:默认锁定到本镜像已完整镜像的版本,不跟随 Latest;
+# 本地定制:默认使用自有镜像仓库(用户指定锁定 v0.1.301),可用 OPENBOX_REPO=owner/repo 覆盖
+REPO="${OPENBOX_REPO:-tools-lfre/Open-Box-No_Disk_memory}"
+# 本地定制:默认锁定到 v0.1.301,不跟随 Latest;
 # 设 OPENBOX_INSTALL_VERSION=auto 可恢复跟随仓库最新版本。
-OPENBOX_INSTALL_VERSION="${OPENBOX_INSTALL_VERSION:-v0.1.526}"
+OPENBOX_INSTALL_VERSION="${OPENBOX_INSTALL_VERSION:-v0.1.301}"
 INSTALL_ROOT="/opt/open-box"
 # OpenWrt 的 /tmp 通常是 tmpfs，会把下载包直接计入运行内存。
 # 下载临时目录默认放在 /opt 所在的持久化文件系统；需要时可用 OPENBOX_TMPDIR
@@ -474,7 +474,7 @@ check_storage() {
     warn_blocking "可用存储低于建议值" \
       "约 $((kb / 1024))MB 可用" \
       "建议至少 $((MIN_FREE_KB / 1024))MB 可用空间" \
-      "v0.1.526 arm64 包压缩约 53MB、解压约 134MB;空间不足时下载会在约 40MB 处报 curl (23) 或解包报 No space left on device。请先扩容 /opt(如 extroot 或挂载 U 盘/TF 卡),并把 OPENBOX_TMPDIR 指向有空间的目录;失败不会破坏现有数据。"
+      "v0.1.301 arm64 包压缩约 72MB、解压约 167MB(含 94MB Node 运行时);空间不足时下载会在约 40MB 处报 curl (23) 或解包报 No space left on device。若 /tmp 内存盘有 180MB+ 可用,可执行 scripts/install-low-storage.sh 走流式解压方案;或扩容 /opt(extroot/U 盘)并把 OPENBOX_TMPDIR 指向有空间的目录;失败不会破坏现有数据。"
   fi
 }
 
@@ -517,9 +517,9 @@ check_existing_install() {
     fi
     # 光说"请使用 update.sh"没用:用户照着敲 update.sh 只会得到 not found(真机反馈)。给完整命令。
     die "$INSTALL_ROOT 已存在且包含完整安装。如需升级,请复制下面这条命令运行:
-  curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/update.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box-No_Disk_memory/main/scripts/update.sh | sh
 如 GitHub 无法直连,可走镜像:
-  curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/update.sh | sh
+  curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/tools-lfre/Open-Box-No_Disk_memory/main/scripts/update.sh | sh
 (也可以在面板或 LuCI → 服务 → Open-Box 页面里点升级。)"
   fi
   info "检测到保留的 $INSTALL_ROOT/data(此前卸载时选择了保留数据),安装将复用它。"
@@ -919,7 +919,7 @@ fetch_to_file() {
 }
 
 # 镜像通道把整条 URL(含协议头)拼在前缀后面,例如:
-#   https://<前缀>/https://github.com/tools-lfre/Open-Box/releases/...
+#   https://<前缀>/https://github.com/tools-lfre/Open-Box-No_Disk_memory/releases/...
 build_url() {
   url="$1"
   if [ "$CHANNEL" = "mirror" ] && [ -n "$MIRROR_PREFIX" ]; then
@@ -1639,8 +1639,8 @@ _space_tmp=$(df -Pk "$TMP_PARENT" 2>/dev/null | awk 'END { print $4 }')
 _space_opt=$(df -Pk "$(dirname -- "$INSTALL_ROOT")" 2>/dev/null | awk 'END { print $4 }')
 case "$_space_tmp" in ''|*[!0-9]*) _space_tmp=999999 ;; esac
 case "$_space_opt" in ''|*[!0-9]*) _space_opt=999999 ;; esac
-if [ "$_space_tmp" -lt 60000 ] || [ "$_space_opt" -lt 140000 ]; then
-  warn "容量预警:临时目录 $TMP_PARENT 约 $(($_space_tmp / 1024))MB 可用,安装分区 $(dirname -- "$INSTALL_ROOT") 约 $(($_space_opt / 1024))MB 可用;v0.1.526 需下载约 53MB、解压约 134MB。空间不足将在下载末尾报 curl (23) 或解包失败。建议扩容 /opt 或挂载外部存储,并设置 OPENBOX_TMPDIR=<外部存储目录>。"
+if [ "$_space_tmp" -lt 80000 ] || [ "$_space_opt" -lt 170000 ]; then
+  warn "容量预警:临时目录 $TMP_PARENT 约 $(($_space_tmp / 1024))MB 可用,安装分区 $(dirname -- "$INSTALL_ROOT") 约 $(($_space_opt / 1024))MB 可用;v0.1.301 需下载约 72MB、解压约 167MB。空间不足将在下载末尾报 curl (23) 或解包失败。若 /tmp 内存盘有 180MB+ 可用,建议执行 scripts/install-low-storage.sh 走流式解压;或扩容 /opt 并设置 OPENBOX_TMPDIR=<外部存储目录>。"
 fi
 TMP_DL=$(make_tmp_dir "$TMP_PARENT/.open-box-install") || die "无法在 $TMP_PARENT 下创建临时目录。"
 trap cleanup_install_dl EXIT
@@ -1979,7 +1979,7 @@ fi
 # 仅修改本机部署脚本/页面,不改动二进制与法律文件(LICENSE 第 2 条允许)。
 openbox_mirror_fixup() {
   _omf_old="liandu2024/Open-Box"
-  _omf_new="${OPENBOX_REPO:-tools-lfre/Open-Box}"
+  _omf_new="${OPENBOX_REPO:-tools-lfre/Open-Box-No_Disk_memory}"
   [ "$_omf_new" = "$_omf_old" ] && return 0
   _omf_files="
     update.sh
