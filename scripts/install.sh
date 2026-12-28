@@ -1,18 +1,14 @@
 #!/bin/sh
 # Open-Box 一键安装脚本(POSIX sh,兼容 OpenWrt ash 与 Debian dash;不使用 bash 专有语法)。
-# 【本地定制】基于上游 v0.1.467 修改:硬件(存储/内存)低于建议值时不再拒绝安装,
-#   改为"醒目提醒 + 倒计时后自动继续";只保留"读不到数值"这类真正的环境错误为致命错误。
-#   倒计时秒数可用环境变量 OPENBOX_HW_WARN_WAIT 覆盖(设为 0 表示只提醒不等待)。
-#   注意:上游更新后本补丁需重新应用。检查点:check_storage()/check_memory() 内
-#   应调用 warn_blocking 而不是 die。
 # 支持 OpenWrt 路由器,以及 Debian / Ubuntu(systemd;见下方 detect_platform 的说明)。
 #
 # 用法:
-#   sh install.sh                  # 直连 GitHub 下载
-#   sh install.sh --mirror         # 通过镜像加速下载,依次探测内置镜像列表,
-#                                   # 选中第一个探测通过的(见下方 BUILTIN_MIRRORS)
-#   sh install.sh --mirror <前缀>   # 通过镜像加速下载,使用给定的镜像前缀,
+#   sh install.sh                  # 全自动模式(优先 GitHub 直连,不通或过慢自动切内置镜像)
+#   sh install.sh --direct         # 强制仅直连 GitHub
+#   sh install.sh --mirror         # 内置镜像优先,全部失败后回退直连
+#   sh install.sh --mirror <前缀>   # 严格仅使用指定镜像前缀(不回退真实 GitHub 或内置镜像),
 #                                   # 例如 --mirror ghproxy.example.com
+#   sh install.sh --file <安装包>   # 离线安装本地完整安装包(.tar.gz;同目录存在 .sha256 时自动校验)
 #
 # 设计要点(修改本脚本时不要丢掉):
 # - 校验通过前绝不触碰 /opt/open-box 安装目录:下载与 SHA256 校验都发生在临时目录,任何一步失败都
@@ -31,11 +27,11 @@ set -eu
 # uhttpd / rpcd 读到,LuCI 的 status.js 曾因此变成 600 而 403(GitHub #103 #106 #110)
 umask 022
 
-# ---- 本地定制:仓库指向自己,彻底摆脱原作者仓库 ----
-# 默认从 Open-Box-No_Disk_memory 仓库取安装包(其 Latest=v0.1.301,跟随 Latest 自动升级);
-# 可用 OPENBOX_REPO=owner/repo 覆盖指向其它镜像。
-# 完全离线时用 OPENBOX_LOCAL_ASSET=<本地 tar.gz 绝对路径> 直接安装,跳过所有网络请求。
-REPO="${OPENBOX_REPO:-tools-lfre/Open-Box-No_Disk_memory}"
+# 本地定制:可用 OPENBOX_REPO=owner/repo 指向其它镜像仓库
+REPO="${OPENBOX_REPO:-tools-lfre/Open-Box}"
+# 本地定制:默认锁定到本镜像已完整镜像的版本,不跟随 Latest;
+# 设 OPENBOX_INSTALL_VERSION=auto 可恢复跟随仓库最新版本。
+OPENBOX_INSTALL_VERSION="${OPENBOX_INSTALL_VERSION:-v0.1.526}"
 INSTALL_ROOT="/opt/open-box"
 # OpenWrt 的 /tmp 通常是 tmpfs，会把下载包直接计入运行内存。
 # 下载临时目录默认放在 /opt 所在的持久化文件系统；需要时可用 OPENBOX_TMPDIR
@@ -48,10 +44,19 @@ MIN_FREE_KB=$((256 * 1024))
 # 最低配机器自己拒之门外。README 的"≥256MB 内存"说的是标称容量,不是这里的检测阈值。
 MIN_MEM_KB=210000
 
-# 下载通道:默认直连(校验和来自 GitHub 本身,最可信);国内慢速网络卡在下载时,
-# 设 OPENBOX_CHANNEL=mirror 走内置加速镜像(ghfast/gh-proxy/llkk),速度显著提升。
-CHANNEL="${OPENBOX_CHANNEL:-direct}"
+CHANNEL="auto"
+CHANNEL_SET=0
 MIRROR_PREFIX=""
+LOCAL_PACKAGE=""
+ADOPTED_SOURCE=""
+BUILTIN_MIRRORS="
+https://ghfast.top
+https://gh-proxy.com
+https://gh.llkk.cc
+"
+OPENBOX_DL_CONNECT_SECS="${OPENBOX_DL_CONNECT_SECS:-15}"
+OPENBOX_DL_LOW_SECS="${OPENBOX_DL_LOW_SECS:-20}"
+OPENBOX_DL_MIN_SPEED="${OPENBOX_DL_MIN_SPEED:-30720}"
 
 # ---------- 基础输出 ----------
 info() { echo "[open-box] $*"; }
@@ -199,24 +204,23 @@ die() {
   exit 1
 }
 
-# ---- 硬件限制降级补丁:start ----
-# 打印带边框的醒目提醒块(检测值 / 建议值 / 风险 / 回退方式),倒计时结束后自动继续。
-# 不读任何输入:常规用法是 `curl ... | sh`,此时 stdin 是管道而非终端,任何
-# "请输入 y 继续"的设计都会立刻读到 EOF 而失败,与"取消限制、让用户装得上"的目的相反。
-# 倒计时期间按 Ctrl-C 仍可中止;秒数可用环境变量 OPENBOX_HW_WARN_WAIT 覆盖,0 表示只提醒不等待。
+# ---- openbox-hw-warn:start ----
+# 【本地定制】硬件(存储/内存)低于建议值时不再拒绝安装/升级,改为醒目提醒 + 倒计时自动继续。
+# 只保留"读不到数值"这类真正的环境错误为致命错误。
+# 倒计时秒数可用环境变量 OPENBOX_HW_WARN_WAIT 覆盖(0=只提醒不等待)。
 warn_blocking() {
   _wb_title="$1"; _wb_got="$2"; _wb_want="$3"; _wb_risk="$4"
   _wb_wait=${OPENBOX_HW_WARN_WAIT:-5}
   echo "" >&2
   echo "========================================================" >&2
-  echo "[open-box] 注意:$1" >&2
-  echo "  检测值:$2" >&2
-  echo "  建议值:$3" >&2
-  echo "  风险:$4" >&2
-  echo "  继续安装后若想回退,可运行卸载脚本:" >&2
+  echo "[open-box] 注意:$_wb_title" >&2
+  echo "  检测值:$_wb_got" >&2
+  echo "  建议值:$_wb_want" >&2
+  echo "  风险:$_wb_risk" >&2
+  echo "  继续后若想回退,可运行卸载脚本:" >&2
   echo "    curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/uninstall.sh | sh -s -- --purge" >&2
   if [ "$_wb_wait" -gt 0 ] 2>/dev/null; then
-    echo "  ${_wb_wait} 秒后自动继续安装,按 Ctrl-C 可中止。" >&2
+    echo "  ${_wb_wait} 秒后自动继续,按 Ctrl-C 可中止。" >&2
     _wb_i=0
     while [ "$_wb_i" -lt "$_wb_wait" ]; do
       _wb_i=$((_wb_i + 1))
@@ -226,16 +230,19 @@ warn_blocking() {
   echo "========================================================" >&2
   return 0
 }
-# ---- 硬件限制降级补丁:end ----
+# ---- openbox-hw-warn:end ----
 
 usage() {
   cat <<'EOF'
-用法: sh install.sh [--mirror [前缀]]
+用法: sh install.sh [--direct | --mirror [前缀] | --file <本地包.tar.gz>] [--port 端口]
 
-  --mirror          使用镜像加速下载发布包,依次探测内置镜像列表,选用第一个
-                     探测通过的(不知道用哪个加速站时用这个)
-  --mirror <前缀>   使用镜像加速下载发布包,指定具体前缀,例如:
+  (默认)            全自动模式:优先 GitHub 直连,不通或过慢自动轮询内置镜像
+  --direct          强制仅直连 GitHub 下载,不回退镜像
+  --mirror          内置镜像优先(依次尝试 ghfast.top / gh-proxy.com / gh.llkk.cc),失败回退直连
+  --mirror <前缀>   严格仅使用指定镜像前缀,例如:
                      --mirror ghproxy.example.com
+  --file <路径>     使用本地完整安装包(.tar.gz)离线安装(跳过联网下载;若存在同名 .sha256 自动校验)
+  --port <端口>     指定面板端口(默认 3036)
   -h, --help        显示本帮助
 EOF
 }
@@ -322,10 +329,29 @@ openbox_current_port() {
 
 PANEL_PORT=""
 
+# 本地定制:OPENBOX_CHANNEL=mirror|direct 可在不传参时指定下载通道
+if [ "$CHANNEL_SET" = "0" ] && [ -n "${OPENBOX_CHANNEL:-}" ]; then
+  case "$OPENBOX_CHANNEL" in
+    mirror) CHANNEL="mirror"; CHANNEL_SET=1 ;;
+    direct) CHANNEL="direct"; CHANNEL_SET=1 ;;
+  esac
+fi
+
 while [ $# -gt 0 ]; do
   case "$1" in
+    --direct)
+      [ -z "$LOCAL_PACKAGE" ] || die "--direct 不能与 --file 同时使用"
+      [ "$CHANNEL" = "auto" ] || [ "$CHANNEL" = "direct" ] || die "--direct 不能与 --mirror 同时使用"
+      CHANNEL="direct"
+      CHANNEL_SET=1
+      MIRROR_PREFIX=""
+      shift
+      ;;
     --mirror)
+      [ -z "$LOCAL_PACKAGE" ] || die "--mirror 不能与 --file 同时使用"
+      [ "$CHANNEL" != "direct" ] || die "--mirror 不能与 --direct 同时使用"
       CHANNEL="mirror"
+      CHANNEL_SET=1
       shift
       # 值可选:紧跟的下一个参数若不是以 -- 开头,当作镜像前缀消费掉;否则
       # (包括没有下一个参数,或下一个参数是另一个 -- 开头的选项)保持
@@ -344,6 +370,14 @@ while [ $# -gt 0 ]; do
         esac
       fi
       ;;
+    --file)
+      [ "$CHANNEL_SET" = "0" ] || die "--file 不能与 --direct 或 --mirror 同时使用"
+      shift
+      [ $# -ge 1 ] || die "--file 后面要跟本地安装包路径"
+      [ -n "$1" ] || die "--file 的路径不能为空"
+      LOCAL_PACKAGE="$1"
+      shift
+      ;;
     --port)
       shift
       [ $# -ge 1 ] || die "--port 后面要跟端口号"
@@ -360,6 +394,31 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ -n "$LOCAL_PACKAGE" ]; then
+  [ -f "$LOCAL_PACKAGE" ] && [ -r "$LOCAL_PACKAGE" ] || die "找不到可读的本地安装包:${LOCAL_PACKAGE}"
+  _lp_resolved=""
+  if command -v readlink >/dev/null 2>&1; then
+    _lp_resolved=$(readlink -f "$LOCAL_PACKAGE" 2>/dev/null || true)
+  fi
+  if [ -z "$_lp_resolved" ] && command -v realpath >/dev/null 2>&1; then
+    _lp_resolved=$(realpath "$LOCAL_PACKAGE" 2>/dev/null || true)
+  fi
+  if [ -n "$_lp_resolved" ] && [ -f "$_lp_resolved" ]; then
+    LOCAL_PACKAGE="$_lp_resolved"
+  else
+    _lp_dir=$(CDPATH= cd -- "$(dirname -- "$LOCAL_PACKAGE")" 2>/dev/null && pwd -P) || die "无法访问本地安装包所在目录:${LOCAL_PACKAGE}"
+    LOCAL_PACKAGE="${_lp_dir%/}/$(basename -- "$LOCAL_PACKAGE")"
+  fi
+  _ir_phys="$INSTALL_ROOT"
+  if [ -d "$INSTALL_ROOT" ]; then
+    _ir_phys=$(CDPATH= cd -- "$INSTALL_ROOT" 2>/dev/null && pwd -P) || _ir_phys="$INSTALL_ROOT"
+  fi
+  case "$LOCAL_PACKAGE" in
+    "${_ir_phys%/}"/*) die "本地安装包不能放在安装目录(${INSTALL_ROOT})内部，避免清理残留或解包时被误删；请移到 /opt 或 /tmp 后重试。" ;;
+  esac
+  OPENBOX_OFFLINE_DEPS=1
+fi
 
 # ---------- 预检 ----------
 check_root() {
@@ -412,11 +471,10 @@ check_storage() {
     ''|*[!0-9]*) die "无法检测可用存储空间(df 命令输出异常)。" ;;
   esac
   if [ "$kb" -lt "$MIN_FREE_KB" ]; then
-    # 【本地定制】低于建议值不再 die 拒绝安装,降级为醒目提醒后继续
     warn_blocking "可用存储低于建议值" \
       "约 $((kb / 1024))MB 可用" \
       "建议至少 $((MIN_FREE_KB / 1024))MB 可用空间" \
-      "安装包约百余 MB,空间不足时下载/解包可能中途失败(curl 报错 23 常见于此);失败不会破坏现有数据。"
+      "v0.1.526 arm64 包压缩约 53MB、解压约 134MB;空间不足时下载会在约 40MB 处报 curl (23) 或解包报 No space left on device。请先扩容 /opt(如 extroot 或挂载 U 盘/TF 卡),并把 OPENBOX_TMPDIR 指向有空间的目录;失败不会破坏现有数据。"
   fi
 }
 
@@ -427,7 +485,6 @@ check_memory() {
     ''|*[!0-9]*) die "无法解析 /proc/meminfo 中的内存信息。" ;;
   esac
   if [ "$mem_kb" -lt "$MIN_MEM_KB" ]; then
-    # 【本地定制】低于建议值不再 die 拒绝安装,降级为醒目提醒后继续
     warn_blocking "内存低于建议值" \
       "约 $((mem_kb / 1024))MB" \
       "建议标称内存至少 256MB" \
@@ -460,8 +517,10 @@ check_existing_install() {
     fi
     # 光说"请使用 update.sh"没用:用户照着敲 update.sh 只会得到 not found(真机反馈)。给完整命令。
     die "$INSTALL_ROOT 已存在且包含完整安装。如需升级,请复制下面这条命令运行:
-       curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/update.sh | sh -s -- --mirror
-     (也可以在面板或 LuCI → 服务 → Open-Box 页面里点升级。)"
+  curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/update.sh | sh
+如 GitHub 无法直连,可走镜像:
+  curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/update.sh | sh
+(也可以在面板或 LuCI → 服务 → Open-Box 页面里点升级。)"
   fi
   info "检测到保留的 $INSTALL_ROOT/data(此前卸载时选择了保留数据),安装将复用它。"
 }
@@ -637,6 +696,18 @@ ensure_dependencies() {
   elif command -v apk >/dev/null 2>&1; then _dep_pm=apk; _dep_verb="apk add"
   elif command -v apt-get >/dev/null 2>&1; then _dep_pm=apt-get; _dep_verb="apt-get install -y --no-install-recommends"; export DEBIAN_FRONTEND=noninteractive
   fi
+  if [ "${OPENBOX_OFFLINE_DEPS:-0}" = "1" ]; then
+    warn "离线安装模式跳过在线补齐依赖，当前缺少系统依赖:${_dep_missing# }。"
+    for _d in $_dep_missing; do
+      _dep_pkg=$(dep_pkg "$_d")
+      if [ -z "$_dep_pkg" ]; then
+        warn "仍缺 ${_d}:$(dep_effect "$_d")。这个内核模块应随系统内核自带，请检查内核配置(modprobe ${_d#kmod-} 的报错)。"
+      else
+        warn "仍缺 ${_d}:$(dep_effect "$_d")。联网后可按需执行:${_dep_pm:-opkg} update && ${_dep_verb:-opkg install} ${_dep_pkg}"
+      fi
+    done
+    return 0
+  fi
   if [ -z "$_dep_pm" ]; then
     warn "缺少系统依赖:${_dep_missing# };没找到 opkg / apk / apt-get,请自行安装。"
   else
@@ -709,30 +780,149 @@ detect_downloader() {
   fi
 }
 
-fetch_to_stdout() {
-  case "$DOWNLOADER" in
-    curl) curl -fsSL --connect-timeout 15 --max-time 60 "$1" ;;
-    wget) wget -q --timeout=60 -O - "$1" ;;
+openbox_is_direct_url() {
+  case "$1" in
+    https://github.com/*|https://raw.githubusercontent.com/*|https://api.github.com/*|https://nodejs.org/*) return 0 ;;
+    *) return 1 ;;
   esac
 }
 
-# 不限总时长(安装包 100 多 MB,慢网络要下很久),但卡住不动要能失败:curl 连续 60 秒低于 1 KB/s、
-# wget 60 秒读不到数据就放弃。以前没有上限,glibc 版 Node 在 nodejs.org 卡住时会一直挂着,
-# 轮不到换 npmmirror(ubuntu23 实测卡在 18 MB 不动)
-fetch_to_file() {
-  case "$DOWNLOADER" in
-    curl) curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 60 -o "$2" "$1" ;;
-    wget) wget -q --timeout=60 -O "$2" "$1" ;;
+openbox_file_size() {
+  [ -f "$1" ] || { echo 0; return 0; }
+  _ofs_sz=$(ls -ln -- "$1" 2>/dev/null | awk 'NR==1{print $5}')
+  case "$_ofs_sz" in
+    ''|*[!0-9]*)
+      _ofs_sz=$(wc -c < "$1" 2>/dev/null | awk '{print $1}')
+      case "$_ofs_sz" in ''|*[!0-9]*) _ofs_sz=0 ;; esac
+      ;;
   esac
+  printf '%s\n' "$_ofs_sz"
+}
+
+openbox_kill_pid() {
+  _kd_pid="$1"
+  kill "$_kd_pid" 2>/dev/null || true
+  _kd_w=0
+  while kill -0 "$_kd_pid" 2>/dev/null && [ "$_kd_w" -lt 3 ]; do
+    sleep 1
+    _kd_w=$((_kd_w + 1))
+  done
+  kill -9 "$_kd_pid" 2>/dev/null || true
+  wait "$_kd_pid" 2>/dev/null || true
+}
+
+openbox_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$1" 2>/dev/null | awk '{print $1}' | tr 'A-F' 'a-f'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -- "$1" 2>/dev/null | awk '{print $1}' | tr 'A-F' 'a-f'
+  else
+    return 1
+  fi
+}
+
+openbox_looks_like_html() {
+  _lh_head=$(LC_ALL=C dd if="$1" bs=64 count=1 2>/dev/null | LC_ALL=C tr -d '\000\r\n\t ')
+  case "$_lh_head" in
+    '<'*) return 0 ;;
+  esac
+  return 1
+}
+
+DL_FAIL_REASON=""
+openbox_verify_download() {
+  _vd_file="$1"
+  _vd_want=$(printf '%s' "${2:-}" | tr 'A-F' 'a-f')
+  if [ ! -s "$_vd_file" ]; then
+    DL_FAIL_REASON="空文件"
+    return 1
+  fi
+  if openbox_looks_like_html "$_vd_file"; then
+    DL_FAIL_REASON="返回 HTML 错误页"
+    return 1
+  fi
+  if [ -n "$_vd_want" ]; then
+    _vd_have=$(openbox_sha256 "$_vd_file") || { DL_FAIL_REASON="缺少 sha256sum/shasum"; return 1; }
+    if [ "$_vd_have" != "$_vd_want" ]; then
+      DL_FAIL_REASON="SHA256 不匹配"
+      return 1
+    fi
+    return 0
+  fi
+  case "$_vd_file" in
+    *.tar.gz|*.tgz)
+      if command -v gzip >/dev/null 2>&1 && ! gzip -t "$_vd_file" >/dev/null 2>&1; then
+        DL_FAIL_REASON="非有效 gzip 压缩包"
+        return 1
+      fi
+      ;;
+  esac
+  return 0
+}
+
+_fetch_stdout_with_proxy() {
+  _fsp_url="$1"
+  _fsp_px="${2:-}"
+  _fsp_np="${3:-}"
+  case "$DOWNLOADER" in
+    curl) env http_proxy="$_fsp_px" https_proxy="$_fsp_px" HTTP_PROXY="$_fsp_px" HTTPS_PROXY="$_fsp_px" all_proxy="" ALL_PROXY="" no_proxy="$_fsp_np" curl -fsSL --noproxy "$_fsp_np" --connect-timeout 5 --max-time 15 "$_fsp_url" ;;
+    wget) env http_proxy="$_fsp_px" https_proxy="$_fsp_px" HTTP_PROXY="$_fsp_px" HTTPS_PROXY="$_fsp_px" all_proxy="" ALL_PROXY="" no_proxy="$_fsp_np" wget -q -T 15 -O - "$_fsp_url" ;;
+  esac
+}
+
+fetch_to_stdout() {
+  if openbox_is_direct_url "$1"; then
+    if [ -n "${OPENBOX_FETCH_PROXY:-}" ]; then
+      _ftso_rc=0
+      _fetch_stdout_with_proxy "$1" "$OPENBOX_FETCH_PROXY" "${OPENBOX_FETCH_NO_PROXY:-localhost,127.0.0.1,::1}" || _ftso_rc=$?
+      [ "$_ftso_rc" = "0" ] && return 0
+      [ "$_ftso_rc" = "60" ] && return 60
+      _ftso_rc=0
+      _fetch_stdout_with_proxy "$1" "" "*" || _ftso_rc=$?
+      return "$_ftso_rc"
+    fi
+    _ftso_rc=0
+    _fetch_stdout_with_proxy "$1" "${http_proxy:-}" "${no_proxy:-}" || _ftso_rc=$?
+    return "$_ftso_rc"
+  fi
+  _fetch_stdout_with_proxy "$1" "" "*"
+}
+
+_fetch_file_with_proxy() {
+  _ffp_url="$1"
+  _ffp_out="$2"
+  _ffp_px="${3:-}"
+  _ffp_np="${4:-}"
+  case "$DOWNLOADER" in
+    curl) env http_proxy="$_ffp_px" https_proxy="$_ffp_px" HTTP_PROXY="$_ffp_px" HTTPS_PROXY="$_ffp_px" all_proxy="" ALL_PROXY="" no_proxy="$_ffp_np" curl -fsSL --noproxy "$_ffp_np" --connect-timeout 10 --speed-limit 30720 --speed-time 20 -o "$_ffp_out" "$_ffp_url" ;;
+    wget) env http_proxy="$_ffp_px" https_proxy="$_ffp_px" HTTP_PROXY="$_ffp_px" HTTPS_PROXY="$_ffp_px" all_proxy="" ALL_PROXY="" no_proxy="$_ffp_np" wget -q -T 20 -O "$_ffp_out" "$_ffp_url" ;;
+  esac
+}
+
+# 大包下载:限低速 30KB/s 持续 20s 即判停并换源;直连先走 7891(若就绪)失败再裸连,镜像始终直拨
+fetch_to_file() {
+  if openbox_is_direct_url "$1"; then
+    if [ -n "${OPENBOX_FETCH_PROXY:-}" ]; then
+      _ftf_rc=0
+      _fetch_file_with_proxy "$1" "$2" "$OPENBOX_FETCH_PROXY" "${OPENBOX_FETCH_NO_PROXY:-localhost,127.0.0.1,::1}" || _ftf_rc=$?
+      [ "$_ftf_rc" = "0" ] && return 0
+      [ "$_ftf_rc" = "60" ] && return 60
+      _ftf_rc=0
+      _fetch_file_with_proxy "$1" "$2" "" "*" || _ftf_rc=$?
+      return "$_ftf_rc"
+    fi
+    _ftf_rc=0
+    _fetch_file_with_proxy "$1" "$2" "${http_proxy:-}" "${no_proxy:-}" || _ftf_rc=$?
+    return "$_ftf_rc"
+  fi
+  _fetch_file_with_proxy "$1" "$2" "" "*"
 }
 
 # 镜像通道把整条 URL(含协议头)拼在前缀后面,例如:
-#   https://<前缀>/https://github.com/<REPO>/releases/...
-# 这与设计文档给出的 raw.githubusercontent 加速示例是同一种拼法,直连/api/release 三类
-# URL 统一走这条规则,方便镜像服务按同一套反代规则处理。
+#   https://<前缀>/https://github.com/tools-lfre/Open-Box/releases/...
 build_url() {
   url="$1"
-  if [ "$CHANNEL" = "mirror" ]; then
+  if [ "$CHANNEL" = "mirror" ] && [ -n "$MIRROR_PREFIX" ]; then
     case "$MIRROR_PREFIX" in
       http://*|https://*) printf '%s/%s\n' "${MIRROR_PREFIX%/}" "$url" ;;
       *) printf 'https://%s/%s\n' "${MIRROR_PREFIX%/}" "$url" ;;
@@ -743,21 +933,45 @@ build_url() {
 }
 
 # ---- openbox-download-sources:start ----
-# 这一段在 install.sh / update.sh 里一模一样。下载正文失败时按顺序换来源再试:当前通道 → 其余内置镜像 → 直连
-# (当前是镜像时)。以前一次失败就退出——同一个镜像每次都在同一处断开的用户永远装不上(GitHub #330:Debian 13 +
-# ghfast.top,每次 SSL unexpected eof)。每行一个「来源 完整地址」,来源是 direct 或镜像前缀;BUILTIN_MIRRORS 在调用时已定义
+# 这一段在 install.sh / update.sh 里一模一样。
+#   - CHANNEL=mirror 且 MIRROR_PREFIX 非空(--mirror <自定义前缀>):严格单源,绝不回退真实 GitHub 或内置镜像
+#   - CHANNEL=direct(--direct):强制仅直连
+#   - CHANNEL=mirror 且 MIRROR_PREFIX 为空(--mirror):内置镜像优先,失败再直连
+#   - CHANNEL=auto(默认):GitHub 直连优先,失败/过慢自动轮询内置镜像
+# 每行一个「来源 完整地址」,来源是 direct 或镜像前缀;BUILTIN_MIRRORS 在调用时已定义
 openbox_download_sources() {
-  # 调用方常把 IFS 设成只有换行(逐行读结果),这里要按空白拆
   _ds_ifs=$IFS
   IFS='
 	 '
-  if [ "$CHANNEL" = "mirror" ] && [ -n "$MIRROR_PREFIX" ]; then _ds_cur="$MIRROR_PREFIX"; else _ds_cur="direct"; fi
-  _ds_list="$_ds_cur"
-  for _ds_m in $BUILTIN_MIRRORS; do
-    [ "$_ds_m" = "$_ds_cur" ] || _ds_list="$_ds_list $_ds_m"
-  done
-  [ "$_ds_cur" = "direct" ] || _ds_list="$_ds_list direct"
+  _ds_list=""
+  if [ "$CHANNEL" = "mirror" ] && [ -n "${MIRROR_PREFIX:-}" ]; then
+    _ds_list="$MIRROR_PREFIX"
+  elif [ "$CHANNEL" = "direct" ]; then
+    _ds_list="direct"
+  else
+    if [ "$CHANNEL" = "mirror" ]; then
+      _ds_base=""
+      for _ds_m in $BUILTIN_MIRRORS; do
+        [ -n "$_ds_m" ] && _ds_base="$_ds_base $_ds_m"
+      done
+      _ds_base="$_ds_base direct"
+    else
+      _ds_base="direct"
+      for _ds_m in $BUILTIN_MIRRORS; do
+        [ -n "$_ds_m" ] && _ds_base="$_ds_base $_ds_m"
+      done
+    fi
+    if [ -n "${ADOPTED_SOURCE:-}" ]; then
+      _ds_list="$ADOPTED_SOURCE"
+      for _ds_m in $_ds_base; do
+        [ "$_ds_m" = "$ADOPTED_SOURCE" ] || _ds_list="$_ds_list $_ds_m"
+      done
+    else
+      _ds_list="$_ds_base"
+    fi
+  fi
   for _ds_src in $_ds_list; do
+    [ -n "$_ds_src" ] || continue
     case "$_ds_src" in
       direct) printf 'direct %s\n' "$1" ;;
       http://*|https://*) printf '%s %s/%s\n' "$_ds_src" "${_ds_src%/}" "$1" ;;
@@ -769,91 +983,282 @@ openbox_download_sources() {
 # 拼好镜像前缀的地址还原成原始地址(升级时组件脚本传进来的就是拼好的)
 openbox_unmirror_url() {
   _uu="$1"
-  if [ "$CHANNEL" = "mirror" ] && [ -n "$MIRROR_PREFIX" ]; then
-    case "$MIRROR_PREFIX" in
-      http://*|https://*) _uu_p="${MIRROR_PREFIX%/}/" ;;
-      *) _uu_p="https://${MIRROR_PREFIX%/}/" ;;
+  _uu_ifs=$IFS
+  IFS='
+	 '
+  for _uu_cand in ${MIRROR_PREFIX:+"$MIRROR_PREFIX"} ${ADOPTED_SOURCE:+"$ADOPTED_SOURCE"} $BUILTIN_MIRRORS; do
+    [ -n "$_uu_cand" ] || continue
+    case "$_uu_cand" in
+      http://*|https://*) _uu_p="${_uu_cand%/}/" ;;
+      *) _uu_p="https://${_uu_cand%/}/" ;;
     esac
-    case "$_uu" in "$_uu_p"*) _uu="${_uu#"$_uu_p"}" ;; esac
-  fi
+    case "$_uu" in
+      "$_uu_p"*)
+        _uu="${_uu#"$_uu_p"}"
+        break
+        ;;
+    esac
+  done
+  IFS=$_uu_ifs
   printf '%s\n' "$_uu"
 }
-# 哪个来源下载成功就改用它,后面的下载先从它开始
+# 仅在全自动模式(CHANNEL=auto)下复用引导阶段命中的内置镜像,严格白名单校验防注入/劫持
+openbox_init_adopted_source() {
+  [ "$CHANNEL" = "auto" ] || return 0
+  [ -z "${ADOPTED_SOURCE:-}" ] || return 0
+  _ias_cand="${OPENBOX_ADOPTED_SOURCE:-}"
+  [ -n "$_ias_cand" ] || return 0
+  _ias_ifs=$IFS
+  IFS='
+	 '
+  for _ias_m in $BUILTIN_MIRRORS; do
+    [ -n "$_ias_m" ] || continue
+    if [ "$_ias_cand" = "$_ias_m" ]; then
+      ADOPTED_SOURCE="$_ias_m"
+      break
+    fi
+  done
+  IFS=$_ias_ifs
+}
+# 哪个来源下载成功就优先用它(仅 auto / 无前缀 --mirror 生效,不破坏 --direct 或 --mirror <自定义前缀>)
 openbox_adopt_source() {
-  case "$1" in
-    direct) CHANNEL=direct; MIRROR_PREFIX="" ;;
-    *) CHANNEL=mirror; MIRROR_PREFIX="$1" ;;
-  esac
+  if [ "$CHANNEL" = "mirror" ] && [ -n "${MIRROR_PREFIX:-}" ]; then
+    return 0
+  fi
+  [ "$CHANNEL" = "direct" ] && return 0
+  ADOPTED_SOURCE="$1"
 }
 openbox_source_label() {
   case "$1" in direct) echo "GitHub 直连" ;; *) echo "$1" ;; esac
 }
+openbox_short_source_label() {
+  case "$1" in
+    direct) echo "GitHub 直连" ;;
+    *)
+      _sl="${1#https://}"
+      _sl="${_sl#http://}"
+      printf '%s\n' "${_sl%/}"
+      ;;
+  esac
+}
 # ---- openbox-download-sources:end ----
 
-detect_downloader
+openbox_init_adopted_source
+if [ -z "$LOCAL_PACKAGE" ]; then
+  detect_downloader
+fi
 
 # ---------- 资产地址 ----------
-# 不查询 api.github.com 解析最新版本号:常见的 gh-proxy 类加速站只代理 github.com
-# 与 raw.githubusercontent.com,不代理 api.github.com——镜像通道会恰好在"查询最新
-# 版本"这一步失败;直连通道则受未认证 API 限流(60 次/小时/IP,CGNAT 下更容易撞)。
-# 改用 releases/latest/download/<资产名> 这一稳定直链:GitHub 自己把它 302 到最新
-# release 里同名资产,常见加速站也普遍代理这条路径。资产名不带版本号(由
-# build-release.sh 产出,见 Important 5),真正装的是哪个版本
-# 校验通过、解包完成后从 meta.json 里读(见下方)。
-# 先直连 GitHub 看一眼 releases/latest 的 302 指向哪个 tag(几十字节,8 秒超时),拿到就
-# 下载带版本号的资产:每个版本 URL 唯一,加速镜像缓存了上一版同名的稳定资产也串不过来
-# (update.sh 里有同样的处理和真机踩坑记录)。直连探不到、走的是镜像通道时再经镜像问一次(选好镜像之后,
-# 见下方;和 update.sh 一样,审查第六项),还拿不到才退回稳定资产名。
 # ---- openbox-router-release:start ----
 # GitHub Latest 可能是仅发布客户端的版本。只接受带独立升级脚本校验文件的
 # 路由器正式版；Latest 不符合时，从公开 Release feed 中按版本倒序查找。
-# 使用 github.com 页面及资产，镜像无需支持 api.github.com，也不依赖 JSON 工具。
-resolve_latest_tag_from() {
+# auto 模式下优先直连 GitHub，不通或超时自动轮询内置镜像；--mirror <前缀> 仅查该前缀。
+_rr_is_direct() {
+  case "$1" in
+    https://github.com/*|https://raw.githubusercontent.com/*|https://api.github.com/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+_rr_ver_lt() {
+  awk -v a="${1#v}" -v b="${2#v}" '
+    BEGIN {
+      na = split(a, aa, "."); nb = split(b, bb, ".");
+      for (i = 1; i <= 3; i++) {
+        av = (i <= na ? aa[i] + 0 : 0); bv = (i <= nb ? bb[i] + 0 : 0);
+        if (av < bv) exit 0;
+        if (av > bv) exit 1;
+      }
+      exit 1;
+    }'
+}
+_rr_head_tag() {
+  _rht_url="$1"
+  _rht_px="${2:-}"
+  _rht_np="${3:-}"
   case "$DOWNLOADER" in
-    curl) env http_proxy="${OPENBOX_FETCH_PROXY:-${http_proxy:-}}" https_proxy="${OPENBOX_FETCH_PROXY:-${https_proxy:-}}" no_proxy="${OPENBOX_FETCH_NO_PROXY:-${no_proxy:-}}" curl -sI --connect-timeout 8 --max-time 12 "$1" 2>/dev/null ;;
-    wget) env http_proxy="${OPENBOX_FETCH_PROXY:-${http_proxy:-}}" https_proxy="${OPENBOX_FETCH_PROXY:-${https_proxy:-}}" no_proxy="${OPENBOX_FETCH_NO_PROXY:-${no_proxy:-}}" wget -q -O - --timeout=12 "$1" 2>/dev/null | sed -n 's|.*/releases/tag/\(v[0-9][0-9A-Za-z._-]*\).*|\1|p' | head -n 1 ;;
+    curl) env http_proxy="$_rht_px" https_proxy="$_rht_px" HTTP_PROXY="$_rht_px" HTTPS_PROXY="$_rht_px" all_proxy="" ALL_PROXY="" no_proxy="$_rht_np" curl -sI --noproxy "$_rht_np" --connect-timeout 5 --max-time 10 "$_rht_url" 2>/dev/null ;;
+    wget) env http_proxy="$_rht_px" https_proxy="$_rht_px" HTTP_PROXY="$_rht_px" HTTPS_PROXY="$_rht_px" all_proxy="" ALL_PROXY="" no_proxy="$_rht_np" wget -q -O - -T 10 "$_rht_url" 2>/dev/null | sed -n 's|.*/releases/tag/\(v[0-9][0-9A-Za-z._-]*\).*|\1|p' | head -n 1 ;;
   esac | sed -n 's/^[Ll]ocation: .*\/releases\/tag\/\(v[0-9][0-9A-Za-z._-]*\).*/\1/p; /^v[0-9][0-9A-Za-z._-]*$/p' | head -n 1
 }
-router_release_text() {
+resolve_latest_tag_from() {
+  if _rr_is_direct "$1"; then
+    if [ -n "${OPENBOX_FETCH_PROXY:-}" ]; then
+      _rlt_tag=$(_rr_head_tag "$1" "$OPENBOX_FETCH_PROXY" "${OPENBOX_FETCH_NO_PROXY:-localhost,127.0.0.1,::1}") || _rlt_tag=""
+      [ -n "$_rlt_tag" ] && { printf '%s\n' "$_rlt_tag"; return 0; }
+      _rlt_rc=0
+      _rr_head_tag "$1" "" "*" || _rlt_rc=$?
+      return "$_rlt_rc"
+    fi
+    _rlt_rc=0
+    _rr_head_tag "$1" "${http_proxy:-}" "${no_proxy:-}" || _rlt_rc=$?
+    return "$_rlt_rc"
+  fi
+  _rr_head_tag "$1" "" "*"
+}
+_rr_get_text() {
+  _rgt_url="$1"
+  _rgt_to="${2:-10}"
+  _rgt_px="${3:-}"
+  _rgt_np="${4:-}"
   case "$DOWNLOADER" in
-    curl) env http_proxy="${OPENBOX_FETCH_PROXY:-${http_proxy:-}}" https_proxy="${OPENBOX_FETCH_PROXY:-${https_proxy:-}}" no_proxy="${OPENBOX_FETCH_NO_PROXY:-${no_proxy:-}}" curl -fsSL --connect-timeout 8 --max-time 20 "$1" ;;
-    wget) env http_proxy="${OPENBOX_FETCH_PROXY:-${http_proxy:-}}" https_proxy="${OPENBOX_FETCH_PROXY:-${https_proxy:-}}" no_proxy="${OPENBOX_FETCH_NO_PROXY:-${no_proxy:-}}" wget -q -O - --timeout=20 "$1" ;;
+    curl) env http_proxy="$_rgt_px" https_proxy="$_rgt_px" HTTP_PROXY="$_rgt_px" HTTPS_PROXY="$_rgt_px" all_proxy="" ALL_PROXY="" no_proxy="$_rgt_np" curl -fsSL --noproxy "$_rgt_np" --connect-timeout 5 --max-time "$_rgt_to" "$_rgt_url" ;;
+    wget) env http_proxy="$_rgt_px" https_proxy="$_rgt_px" HTTP_PROXY="$_rgt_px" HTTPS_PROXY="$_rgt_px" all_proxy="" ALL_PROXY="" no_proxy="$_rgt_np" wget -q -O - -T "$_rgt_to" "$_rgt_url" ;;
   esac
+}
+ROUTER_RELEASE_LAST_RC=0
+router_release_text() {
+  _rrt_to="${2:-10}"
+  ROUTER_RELEASE_LAST_RC=0
+  if _rr_is_direct "$1"; then
+    if [ -n "${OPENBOX_FETCH_PROXY:-}" ]; then
+      if _rr_out=$(_rr_get_text "$1" "$_rrt_to" "$OPENBOX_FETCH_PROXY" "${OPENBOX_FETCH_NO_PROXY:-localhost,127.0.0.1,::1}" 2>/dev/null); then
+        printf '%s\n' "$_rr_out"
+        return 0
+      else
+        ROUTER_RELEASE_LAST_RC=$?
+      fi
+      [ "$ROUTER_RELEASE_LAST_RC" = "60" ] && return 60
+      if _rr_out=$(_rr_get_text "$1" "$_rrt_to" "" "*" 2>/dev/null); then
+        printf '%s\n' "$_rr_out"
+        return 0
+      else
+        ROUTER_RELEASE_LAST_RC=$?
+      fi
+      return "$ROUTER_RELEASE_LAST_RC"
+    fi
+    if _rr_out=$(_rr_get_text "$1" "$_rrt_to" "${http_proxy:-}" "${no_proxy:-}" 2>/dev/null); then
+      printf '%s\n' "$_rr_out"
+      return 0
+    else
+      ROUTER_RELEASE_LAST_RC=$?
+    fi
+    return "$ROUTER_RELEASE_LAST_RC"
+  fi
+  if _rr_out=$(_rr_get_text "$1" "$_rrt_to" "" "*" 2>/dev/null); then
+    printf '%s\n' "$_rr_out"
+    return 0
+  else
+    ROUTER_RELEASE_LAST_RC=$?
+  fi
+  return "$ROUTER_RELEASE_LAST_RC"
 }
 router_release_available() {
   printf '%s\n' "$2" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || return 1
-  _rr_sha=$(router_release_text "$1/releases/download/$2/update.sh.sha256" 2>/dev/null) || return 1
+  _rr_sha=$(router_release_text "$1/releases/download/$2/update.sh.sha256" 10 2>/dev/null) || return 1
   printf '%s\n' "$_rr_sha" | awk '
     NR == 1 { name = $2; sub(/^\*/, "", name); ok = NF == 2 && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ && name == "update.sh" }
     NR > 1 && NF { ok = 0 }
     END { exit !ok }'
 }
-resolve_router_release_tag() {
+_rr_resolve_single() {
   _rr_base=${1%/releases/latest}
-  _rr_latest=$(resolve_latest_tag_from "$1")
-  if router_release_available "$_rr_base" "$_rr_latest"; then
-    printf '%s\n' "$_rr_latest"
+  _rr_latest=$(resolve_latest_tag_from "$1") || _rr_latest=""
+  _rr_cand=""
+  if [ -n "$_rr_latest" ]; then
+    if router_release_available "$_rr_base" "$_rr_latest"; then
+      _rr_cand="$_rr_latest"
+    else
+      [ "${ROUTER_RELEASE_LAST_RC:-0}" = "60" ] && return 60
+    fi
+  fi
+  _rr_need_atom=0
+  if [ -z "$_rr_cand" ]; then
+    _rr_need_atom=1
+  elif [ -n "${ROUTER_MIN_VERSION:-}" ] && ! _rr_ver_lt "$ROUTER_MIN_VERSION" "$_rr_cand"; then
+    _rr_need_atom=1
+  fi
+  if [ "$_rr_need_atom" = "1" ]; then
+    if _rr_feed=$(router_release_text "$_rr_base/releases.atom" 12 2>/dev/null); then
+      :
+    else
+      _rr_rc=$?
+      [ "$_rr_rc" = "60" ] && return 60
+      [ -n "$_rr_cand" ] && { printf '%s\n' "$_rr_cand"; return 0; }
+      return 1
+    fi
+    _rr_tags=$(printf '%s\n' "$_rr_feed" | tr '"' '\n' \
+      | sed -n 's|.*/releases/tag/\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' \
+      | awk '!seen[$0]++' \
+      | awk -F. '{ printf "%010d.%010d.%010d %s\n", substr($1, 2), $2, $3, $0 }' \
+      | sort -r | awk '{ print $2 }')
+    for _rr_tag in $_rr_tags; do
+      [ "$_rr_tag" != "$_rr_latest" ] || continue
+      if [ -n "$_rr_cand" ] && ! _rr_ver_lt "$_rr_cand" "$_rr_tag"; then
+        break
+      fi
+      if router_release_available "$_rr_base" "$_rr_tag"; then
+        _rr_cand="$_rr_tag"
+        break
+      fi
+      [ "${ROUTER_RELEASE_LAST_RC:-0}" = "60" ] && return 60
+    done
+  fi
+  [ -n "$_rr_cand" ] || return 1
+  printf '%s\n' "$_rr_cand"
+}
+ROUTER_RELEASE_SOURCE=""
+resolve_router_release_tag() {
+  ROUTER_RELEASE_SOURCE=""
+  if ! _rr_is_direct "$1"; then
+    _rr_rc=0
+    _rr_resolve_single "$1" || _rr_rc=$?
+    return "$_rr_rc"
+  fi
+  if [ "$CHANNEL" = "mirror" ] && [ -n "${MIRROR_PREFIX:-}" ]; then
+    _rr_rc=0
+    _rr_resolve_single "$(build_url "$1")" || _rr_rc=$?
+    return "$_rr_rc"
+  fi
+  if [ "$CHANNEL" = "direct" ]; then
+    _rr_rc=0
+    _rr_res=$(_rr_resolve_single "$1") || _rr_rc=$?
+    [ "$_rr_rc" = "0" ] && ROUTER_RELEASE_SOURCE="direct"
+    [ -n "$_rr_res" ] && printf '%s\n' "$_rr_res"
+    return "$_rr_rc"
+  fi
+  _rr_stale=""
+  _rr_ifs=$IFS
+  IFS='
+'
+  for _rr_line in $(openbox_download_sources "$1"); do
+    IFS=$_rr_ifs
+    _rr_src=${_rr_line%% *}
+    _rr_u=${_rr_line#* }
+    _rr_rc=0
+    _rr_res=$(_rr_resolve_single "$_rr_u") || _rr_rc=$?
+    if [ "$_rr_rc" = "60" ]; then
+      return 60
+    fi
+    if [ -z "$_rr_res" ]; then
+      [ "$_rr_src" = "direct" ] && TRUSTED_DIRECT_BROKEN=1
+      IFS='
+'
+      continue
+    fi
+    if [ -n "${ROUTER_MIN_VERSION:-}" ] && ! _rr_ver_lt "$ROUTER_MIN_VERSION" "$_rr_res"; then
+      if [ -z "$_rr_stale" ] || _rr_ver_lt "$_rr_stale" "$_rr_res"; then
+        _rr_stale="$_rr_res"
+      fi
+      IFS='
+'
+      continue
+    fi
+    ROUTER_RELEASE_SOURCE="$_rr_src"
+    printf '%s\n' "$_rr_res"
+    return 0
+  done
+  IFS=$_rr_ifs
+  if [ -n "$_rr_stale" ]; then
+    printf '%s\n' "$_rr_stale"
     return 0
   fi
-  _rr_feed=$(router_release_text "$_rr_base/releases.atom" 2>/dev/null) || return 1
-  _rr_tags=$(printf '%s\n' "$_rr_feed" | tr '"' '\n' \
-    | sed -n 's|.*/releases/tag/\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' \
-    | awk '!seen[$0]++' \
-    | awk -F. '{ printf "%010d.%010d.%010d %s\n", substr($1, 2), $2, $3, $0 }' \
-    | sort -r | awk '{ print $2 }')
-  for _rr_tag in $_rr_tags; do
-    [ "$_rr_tag" != "$_rr_latest" ] || continue
-    if router_release_available "$_rr_base" "$_rr_tag"; then
-      printf '%s\n' "$_rr_tag"
-      return 0
-    fi
-  done
   return 1
 }
 # ---- openbox-router-release:end ----
 LATEST_URL="https://github.com/$REPO/releases/latest"
-# 先直连探;探不到说明直连 GitHub 不通(后面的校验文件也就不先试直连),镜像通道时再经镜像问
 resolve_latest_tag_now() {
+  # 本地定制:auto 表示跟随 Latest,解除默认版本锁定
+  [ "${OPENBOX_INSTALL_VERSION:-}" = "auto" ] && OPENBOX_INSTALL_VERSION=""
   # 指定装哪个版本(发布前验收时装还没公开的那个,见 scripts/release-verify/):不探,直接用
   if [ -n "${OPENBOX_INSTALL_VERSION:-}" ]; then
     case "$OPENBOX_INSTALL_VERSION" in
@@ -866,12 +1271,15 @@ resolve_latest_tag_now() {
     LATEST_TAG="$OPENBOX_INSTALL_VERSION"
     return 0
   fi
-  LATEST_TAG=$(resolve_router_release_tag "$LATEST_URL") || LATEST_TAG=""
-  if [ -z "$LATEST_TAG" ]; then
-    TRUSTED_DIRECT_BROKEN=1
-    if [ "$CHANNEL" = "mirror" ] && [ -n "$MIRROR_PREFIX" ]; then
-      LATEST_TAG=$(resolve_router_release_tag "$(build_url "$LATEST_URL")") || LATEST_TAG=""
-    fi
+  _rlt_rc=0
+  LATEST_TAG=$(resolve_router_release_tag "$LATEST_URL") || _rlt_rc=$?
+  if [ "$_rlt_rc" = "60" ]; then
+    die "HTTPS 证书校验失败(curl 退出码 60，缺少 CA 证书或系统时间异常)。请先安装 ca-bundle / ca-certificates 或校准系统时间后重试。"
+  fi
+  if [ "$_rlt_rc" != "0" ] || [ -z "$LATEST_TAG" ]; then
+    LATEST_TAG=""
+  elif [ -n "$ROUTER_RELEASE_SOURCE" ]; then
+    openbox_adopt_source "$ROUTER_RELEASE_SOURCE"
   fi
   case "$LATEST_TAG" in
     *[!A-Za-z0-9._-]*) LATEST_TAG="" ;;
@@ -887,87 +1295,157 @@ set_asset_urls() {
   fi
   SHA_URL="$ASSET_URL.sha256"
 }
-# 直连通道这里就定下来;镜像通道要等选好镜像(探测时用稳定资产名的 .sha256)
 LATEST_TAG=""
 TRUSTED_DIRECT_BROKEN=0
-# ---- 本地定制:离线安装模式 ----
-# 设置 OPENBOX_LOCAL_ASSET=<本机 .tar.gz 绝对路径> 后,完全不访问 GitHub:
-# 版本解析、镜像探测、正文与校验和下载全部跳过,直接用本地包 + 同名 .sha256 校验后安装。
-OPENBOX_LOCAL_ASSET="${OPENBOX_LOCAL_ASSET:-}"
-if [ -n "$OPENBOX_LOCAL_ASSET" ]; then
-  [ -f "$OPENBOX_LOCAL_ASSET" ] || die "本地安装包不存在:$OPENBOX_LOCAL_ASSET"
-  [ -f "$OPENBOX_LOCAL_ASSET.sha256" ] || die "本地安装包缺少同名校验文件:${OPENBOX_LOCAL_ASSET}.sha256"
-  info "离线安装模式:使用本地包 $OPENBOX_LOCAL_ASSET"
-else
-  [ "$CHANNEL" = "mirror" ] || resolve_latest_tag_now
-fi
-set_asset_urls
-if [ -n "$OPENBOX_LOCAL_ASSET" ]; then
-  # 校验文件里记录的名字才是 sha256sum -c 要核对的目标,用它覆盖 ASSET,
-  # 这样无论本地包叫什么(带版本号与否)都能对上校验文件里的文件名。
-  _local_asset_name=$(awk 'NR==1{print $2}' "$OPENBOX_LOCAL_ASSET.sha256" 2>/dev/null | tr -d '\r')
-  case "$_local_asset_name" in
-    ''|*[!A-Za-z0-9._-]*)
-      die "本地校验文件格式异常(第 1 行应含资产名):${OPENBOX_LOCAL_ASSET}.sha256" ;;
-  esac
-  ASSET="$_local_asset_name"
-  # 架构不匹配时提前拦下,避免装错架构的包
-  case "$ASSET" in
-    *"-${ARCH}.tar.gz") : ;;
-    *) die "本地包架构与本机不符:包=$ASSET,本机架构=$ARCH。请选用 ${ARCH} 架构的发布包。" ;;
-  esac
-  info "离线包资产名:$ASSET(架构 $ARCH)"
-fi
 
-# 校验文件(.sha256,几十字节)先直连 GitHub 取,取不到才走镜像:正文走镜像没关系,只要校验和来自 GitHub 本身,
-# 镜像就没法同时换掉正文和校验和(和 update.sh 同一个做法,审查第七项)。内容不像一行哈希的当没取到
+valid_sha_file() {
+  awk '
+    NR == 1 { ok = (NF >= 1 && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/) }
+    NR > 1 && NF { ok = 0 }
+    END { exit !ok }' "$1" 2>/dev/null
+}
+
+valid_json_file() {
+  [ -s "$1" ] || return 1
+  openbox_looks_like_html "$1" && return 1
+  awk '
+    {
+      for (i = 1; i <= length($0); i++) {
+        c = substr($0, i, 1)
+        if (c != " " && c != "\t" && c != "\r" && c != "\n") {
+          if (first == "") first = c
+          last = c
+        }
+      }
+    }
+    END {
+      if ((first == "{" && last == "}") || (first == "[" && last == "]")) exit 0
+      exit 1
+    }' "$1" 2>/dev/null
+}
+
+valid_trusted_file() {
+  _vtf_file="$1"
+  _vtf_kind="${2:-}"
+  [ -s "$_vtf_file" ] || return 1
+  case "$_vtf_kind" in
+    sha) valid_sha_file "$_vtf_file" ;;
+    json) valid_json_file "$_vtf_file" ;;
+    *) ! openbox_looks_like_html "$_vtf_file" ;;
+  esac
+}
+
+# 探测专用的下载函数:短超时(5s 建连 / 10s 总时长),自动区分直连与镜像代理策略
+_fetch_probe_with_proxy() {
+  _fp_url="$1"
+  _fp_out="$2"
+  _fp_px="${3:-}"
+  _fp_np="${4:-}"
+  case "$DOWNLOADER" in
+    curl) env http_proxy="$_fp_px" https_proxy="$_fp_px" HTTP_PROXY="$_fp_px" HTTPS_PROXY="$_fp_px" all_proxy="" ALL_PROXY="" no_proxy="$_fp_np" curl -fsSL --noproxy "$_fp_np" --connect-timeout 5 --max-time 10 -o "$_fp_out" "$_fp_url" ;;
+    wget) env http_proxy="$_fp_px" https_proxy="$_fp_px" HTTP_PROXY="$_fp_px" HTTPS_PROXY="$_fp_px" all_proxy="" ALL_PROXY="" no_proxy="$_fp_np" wget -q -T 10 -O "$_fp_out" "$_fp_url" ;;
+  esac
+}
+
+fetch_to_file_probe() {
+  if openbox_is_direct_url "$1"; then
+    if [ -n "${OPENBOX_FETCH_PROXY:-}" ]; then
+      _ffp_rc=0
+      _fetch_probe_with_proxy "$1" "$2" "$OPENBOX_FETCH_PROXY" "${OPENBOX_FETCH_NO_PROXY:-localhost,127.0.0.1,::1}" || _ffp_rc=$?
+      [ "$_ffp_rc" = "0" ] && return 0
+      [ "$_ffp_rc" = "60" ] && return 60
+      _ffp_rc=0
+      _fetch_probe_with_proxy "$1" "$2" "" "*" || _ffp_rc=$?
+      return "$_ffp_rc"
+    fi
+    _ffp_rc=0
+    _fetch_probe_with_proxy "$1" "$2" "${http_proxy:-}" "${no_proxy:-}" || _ffp_rc=$?
+    return "$_ffp_rc"
+  fi
+  _fetch_probe_with_proxy "$1" "$2" "" "*"
+}
+
+# 校验文件(.sha256 / components.json):auto 模式下优先直连取作信任锚,不通或返回 HTML 时置
+# TRUSTED_DIRECT_BROKEN=1 后轮询内置镜像并严格校验格式;curl 60(缺 CA 证书)立即报错
 fetch_to_file_trusted() {
-  if [ "$CHANNEL" = "mirror" ] && [ "$TRUSTED_DIRECT_BROKEN" = "0" ]; then
-    if fetch_to_file_probe "$1" "$2" 2>/dev/null && valid_sha_file "$2"; then
+  _ftt_url="$1"
+  _ftt_out="$2"
+  _ftt_kind="${3:-}"
+  if [ -z "$_ftt_kind" ]; then
+    case "$_ftt_url" in
+      *.sha256) _ftt_kind="sha" ;;
+      *.json) _ftt_kind="json" ;;
+    esac
+  fi
+  if [ "$CHANNEL" = "mirror" ] && [ -n "$MIRROR_PREFIX" ]; then
+    rm -f "$_ftt_out"
+    _ftt_rc=0
+    fetch_to_file_probe "$(build_url "$_ftt_url")" "$_ftt_out" 2>/dev/null || _ftt_rc=$?
+    [ "$_ftt_rc" = "60" ] && die "HTTPS 证书校验失败(curl 退出码 60，缺少 CA 证书或系统时间异常)。请先安装 ca-bundle / ca-certificates 或校准系统时间后重试。"
+    [ "$_ftt_rc" = "0" ] && valid_trusted_file "$_ftt_out" "$_ftt_kind" && return 0
+    rm -f "$_ftt_out"
+    return 1
+  fi
+  if [ "$CHANNEL" = "direct" ]; then
+    rm -f "$_ftt_out"
+    _ftt_rc=0
+    fetch_to_file_probe "$_ftt_url" "$_ftt_out" 2>/dev/null || _ftt_rc=$?
+    [ "$_ftt_rc" = "60" ] && die "HTTPS 证书校验失败(curl 退出码 60，缺少 CA 证书或系统时间异常)。请先安装 ca-bundle / ca-certificates 或校准系统时间后重试。"
+    [ "$_ftt_rc" = "0" ] && valid_trusted_file "$_ftt_out" "$_ftt_kind" && return 0
+    rm -f "$_ftt_out"
+    return 1
+  fi
+  if [ "$CHANNEL" = "auto" ] && [ "$TRUSTED_DIRECT_BROKEN" = "0" ]; then
+    rm -f "$_ftt_out"
+    _ftt_rc=0
+    fetch_to_file_probe "$_ftt_url" "$_ftt_out" 2>/dev/null || _ftt_rc=$?
+    if [ "$_ftt_rc" = "60" ]; then
+      rm -f "$_ftt_out"
+      die "HTTPS 证书校验失败(curl 退出码 60，缺少 CA 证书或系统时间异常)。请先安装 ca-bundle / ca-certificates 或校准系统时间后重试。"
+    fi
+    if [ "$_ftt_rc" = "0" ] && valid_trusted_file "$_ftt_out" "$_ftt_kind"; then
       return 0
     fi
     TRUSTED_DIRECT_BROKEN=1
+    rm -f "$_ftt_out"
   fi
-  fetch_to_file "$(build_url "$1")" "$2"
-}
-valid_sha_file() {
-  _vs_hash=$(awk 'NR==1{print $1}' "$1" 2>/dev/null)
-  [ "${#_vs_hash}" = 64 ] || return 1
-  case "$_vs_hash" in *[!0-9a-fA-F]*) return 1 ;; esac
-  return 0
+  _ftt_ifs=$IFS
+  IFS='
+'
+  for _ftt_line in $(openbox_download_sources "$_ftt_url"); do
+    IFS=$_ftt_ifs
+    _ftt_src=${_ftt_line%% *}
+    _ftt_full=${_ftt_line#* }
+    if [ "$_ftt_src" = "direct" ] && { [ "$CHANNEL" = "auto" ] || [ "$TRUSTED_DIRECT_BROKEN" = "1" ]; }; then
+      IFS='
+'
+      continue
+    fi
+    rm -f "$_ftt_out"
+    _ftt_rc=0
+    fetch_to_file_probe "$_ftt_full" "$_ftt_out" 2>/dev/null || _ftt_rc=$?
+    if [ "$_ftt_rc" = "60" ]; then
+      rm -f "$_ftt_out"
+      die "HTTPS 证书校验失败(curl 退出码 60，缺少 CA 证书或系统时间异常)。请先安装 ca-bundle / ca-certificates 或校准系统时间后重试。"
+    fi
+    if [ "$_ftt_rc" = "0" ] && valid_trusted_file "$_ftt_out" "$_ftt_kind"; then
+      return 0
+    fi
+    [ "$_ftt_src" = "direct" ] && TRUSTED_DIRECT_BROKEN=1
+    rm -f "$_ftt_out"
+    IFS='
+'
+  done
+  IFS=$_ftt_ifs
+  return 1
 }
 
-# ---------- 内置镜像列表(--mirror 不带前缀时使用)----------
-# 三个都是 2026-09-01 现场验证过的:能取到与直连字节级一致的 releases/latest 资产
-# (.sha256 与 106MB tarball 均验证过),也能代理 raw.githubusercontent.com。按此顺序
-# 依次探测,选中第一个探测通过的——加速站是出了名的会挂,所以不能假设列表里第一个
-# 永远可用,必须能在探测失败时继续试下一个,而不是直接报错退出。update.sh 里维护
-# 着同一份列表(两边都是 curl | sh 单文件直跑,没有可共享的公共库文件,只能保持
-# 内容一致、各自维护一份)。
-BUILTIN_MIRRORS="
-https://ghfast.top
-https://gh-proxy.com
-https://gh.llkk.cc
-"
-
-# 探测专用的下载函数:比 fetch_to_file 多加连接/总时长上限,避免探测阶段卡在一个
-# 已经死掉、只是不返回错误而是一直不响应的加速站上——真正下载正文时仍用不限时的
-# fetch_to_file,不希望网络慢的用户被这里的短超时误伤。
-fetch_to_file_probe() {
-  case "$DOWNLOADER" in
-    curl) curl -fsSL --connect-timeout 8 --max-time 20 -o "$2" "$1" ;;
-    wget) wget -q --timeout=20 -O "$2" "$1" ;;
-  esac
-}
-
-# 探测单个镜像前缀是否真的可用:请求发布资产的 .sha256 文件(几十字节,不是
-# 106MB 正文),并连内容一起校验格式(64 位十六进制哈希 + 空白 + 资产名)——失效
-# 的加速站经常返回 200 状态的 HTML 错误页而不是网络层错误,只看 curl/wget 的
-# 退出码不够,必须验证内容,否则会把"死了但仍应答"的镜像误判为可用。
 probe_mirror_prefix() {
   candidate="$1"
   probe_file="$TMP_DL/.mirror-probe"
   rm -f "$probe_file"
+  _pm_old_ch="$CHANNEL"
+  _pm_old_mp="$MIRROR_PREFIX"
   if [ "$candidate" = "direct" ]; then
     CHANNEL="direct"
     MIRROR_PREFIX=""
@@ -978,19 +1456,22 @@ probe_mirror_prefix() {
   _pm_sha_url="$SHA_URL"
   case "$_pm_sha_url" in
     */releases/latest/download/*)
-      _pm_tag=$(resolve_router_release_tag "$(build_url "https://github.com/$REPO/releases/latest")") || return 1
+      _pm_tag=$(resolve_router_release_tag "$(build_url "https://github.com/$REPO/releases/latest")") || {
+        CHANNEL="$_pm_old_ch"; MIRROR_PREFIX="$_pm_old_mp"; return 1;
+      }
       _pm_sha_url="https://github.com/$REPO/releases/download/$_pm_tag/$ASSET.sha256"
       ;;
   esac
   probe_url=$(build_url "$_pm_sha_url")
   if ! fetch_to_file_probe "$probe_url" "$probe_file" 2>/dev/null; then
-    # 失败只说明这个来源不可用；不能丢弃当前内核代理或改动正在使用的 DNS。
     rm -f "$probe_file"
+    CHANNEL="$_pm_old_ch"; MIRROR_PREFIX="$_pm_old_mp"
     return 1
   fi
   hash=$(awk 'NR==1{print $1}' "$probe_file" 2>/dev/null)
   name=$(awk 'NR==1{print $2}' "$probe_file" 2>/dev/null)
   rm -f "$probe_file"
+  CHANNEL="$_pm_old_ch"; MIRROR_PREFIX="$_pm_old_mp"
   name=${name#\*}
   if [ "$name" != "$ASSET" ] || [ "${#hash}" != 64 ]; then
     return 1
@@ -1001,114 +1482,252 @@ probe_mirror_prefix() {
   return 0
 }
 
-# 依次尝试内置镜像列表,选中第一个探测通过的前缀写回 MIRROR_PREFIX;全部失败则
-# 报错退出(不触碰 /opt——此时还没开始下载正文)。用户仍可以用 --mirror <前缀>
-# 指定任意其它加速站,这个函数只负责"不知道用哪个"时的自动选择。
-select_builtin_mirror() {
-  info "未指定镜像前缀,依次探测内置镜像列表..."
-  tried=""
-  OLD_IFS=$IFS
-  IFS='
-'
-  for candidate in $BUILTIN_MIRRORS; do
-    IFS="$OLD_IFS"
-    [ -n "$candidate" ] || continue
-    tried="$tried $candidate"
-    info "探测:$candidate"
-    if probe_mirror_prefix "$candidate"; then
-      MIRROR_PREFIX="$candidate"
-      info "已选用镜像:$MIRROR_PREFIX"
-      return 0
-    fi
-    warn "镜像探测失败,尝试下一个:$candidate"
-    IFS='
-'
-  done
-  IFS="$OLD_IFS"
-  MIRROR_PREFIX=""
-  die "内置镜像列表全部探测失败(已尝试:$tried)。可用 --mirror <前缀> 指定其它加速站,或不加 --mirror 直连。"
+_DW_ACTIVE_PID=""
+cleanup_install_dl() {
+  trap '' INT TERM
+  cleanup_partial_install
+  if [ -n "${_DW_ACTIVE_PID:-}" ]; then
+    openbox_kill_pid "$_DW_ACTIVE_PID" 2>/dev/null || true
+    _DW_ACTIVE_PID=""
+  fi
+  if [ -n "${TMP_DL:-}" ]; then
+    safe_rm_rf "$TMP_DL"
+    TMP_DL=""
+  fi
 }
 
-# 正文按 openbox_download_sources 的顺序一个个试,成功的来源留给后面的下载
+_download_watched_once() {
+  _dw_url="$1"
+  _dw_out="$2"
+  _dw_px="${3:-}"
+  _dw_np="${4:-}"
+  rm -f "$_dw_out"
+  case "$DOWNLOADER" in
+    curl) env http_proxy="$_dw_px" https_proxy="$_dw_px" HTTP_PROXY="$_dw_px" HTTPS_PROXY="$_dw_px" all_proxy="" ALL_PROXY="" no_proxy="$_dw_np" curl -fsSL --noproxy "$_dw_np" --connect-timeout 10 --speed-limit 30720 --speed-time 20 -o "$_dw_out" "$_dw_url" & ;;
+    wget) env http_proxy="$_dw_px" https_proxy="$_dw_px" HTTP_PROXY="$_dw_px" HTTPS_PROXY="$_dw_px" all_proxy="" ALL_PROXY="" no_proxy="$_dw_np" wget -q -T 20 -O "$_dw_out" "$_dw_url" & ;;
+  esac
+  _dw_pid=$!
+  _DW_ACTIVE_PID="$_dw_pid"
+  _dw_elapsed=0
+  _dw_low=0
+  _dw_b1=0
+  _dw_b2=0
+  _dw_b3=0
+  DL_FAIL_REASON=""
+  while kill -0 "$_dw_pid" 2>/dev/null; do
+    sleep 1
+    kill -0 "$_dw_pid" 2>/dev/null || break
+    _dw_elapsed=$((_dw_elapsed + 1))
+    _dw_bytes=$(openbox_file_size "$_dw_out")
+    if [ "$_dw_elapsed" -ge 3 ]; then
+      _dw_delta=$((_dw_bytes - _dw_b3))
+      [ "$_dw_delta" -lt 0 ] && _dw_delta=0
+      _dw_speed=$((_dw_delta / 3))
+    else
+      _dw_speed=$((_dw_bytes / _dw_elapsed))
+    fi
+    _dw_b3=$_dw_b2
+    _dw_b2=$_dw_b1
+    _dw_b1=$_dw_bytes
+    if [ $((_dw_elapsed % 5)) -eq 0 ]; then
+      if [ "$_dw_bytes" -gt 0 ]; then
+        _dw_mb_x10=$(( (_dw_bytes * 10) / 1048576 ))
+        _dw_kbps=$(( _dw_speed / 1024 ))
+        info "下载中: 已接收 $((_dw_mb_x10 / 10)).$((_dw_mb_x10 % 10)) MB (约 ${_dw_kbps} KB/s，请勿按 Ctrl+C)..."
+      else
+        info "正在等待下载响应(${_dw_elapsed}s)..."
+      fi
+    fi
+    if [ "$_dw_bytes" -eq 0 ] && [ "$_dw_elapsed" -ge "$OPENBOX_DL_CONNECT_SECS" ]; then
+      DL_FAIL_REASON="首字节停滞超过${OPENBOX_DL_CONNECT_SECS}s"
+      openbox_kill_pid "$_dw_pid"
+      _DW_ACTIVE_PID=""
+      rm -f "$_dw_out"
+      return 1
+    fi
+    if [ "$_dw_elapsed" -ge 5 ]; then
+      if [ "$_dw_speed" -lt "$OPENBOX_DL_MIN_SPEED" ]; then
+        _dw_low=$((_dw_low + 1))
+      else
+        _dw_low=0
+      fi
+      if [ "$_dw_low" -ge "$OPENBOX_DL_LOW_SECS" ]; then
+        DL_FAIL_REASON="持续低速(<$((OPENBOX_DL_MIN_SPEED / 1024))KB/s达${OPENBOX_DL_LOW_SECS}s)"
+        openbox_kill_pid "$_dw_pid"
+        _DW_ACTIVE_PID=""
+        rm -f "$_dw_out"
+        return 1
+      fi
+    fi
+  done
+  _dw_rc=0
+  wait "$_dw_pid" || _dw_rc=$?
+  _DW_ACTIVE_PID=""
+  if [ "$_dw_rc" -ne 0 ]; then
+    rm -f "$_dw_out"
+    DL_FAIL_REASON="下载失败(rc=${_dw_rc})"
+    return "$_dw_rc"
+  fi
+  return 0
+}
+
+# 正文按 openbox_download_sources 的顺序一个个试,每次下载后立即校验非空 + SHA256(或 gzip),
+# 遇到 200 HTML / 校验失败 / 低速停滞立即删文件换下一源,成功的来源留给后面的下载
 download_asset() {
+  _da_orig=$(openbox_unmirror_url "$1")
+  _da_out="$2"
+  _da_sha="${3:-}"
   _da_prev=""
   _da_ifs=$IFS
   IFS='
 '
-  for _da_line in $(openbox_download_sources "$1"); do
+  for _da_line in $(openbox_download_sources "$_da_orig"); do
     IFS=$_da_ifs
     _da_src=${_da_line%% *}
     _da_full=${_da_line#* }
-    [ -n "$_da_prev" ] && warn "从 ${_da_prev} 下载失败,换 $(openbox_source_label "$_da_src") 再试..."
-    rm -f "$2"
-    if fetch_to_file "$_da_full" "$2"; then
+    [ -n "$_da_prev" ] && warn "从 ${_da_prev} 失败(${DL_FAIL_REASON:-网络错误}),换 $(openbox_source_label "$_da_src") 再试..."
+    _da_ok=0
+    if [ "$_da_src" = "direct" ] && [ -n "${OPENBOX_FETCH_PROXY:-}" ]; then
+      _da_rc=0
+      _download_watched_once "$_da_full" "$_da_out" "$OPENBOX_FETCH_PROXY" "${OPENBOX_FETCH_NO_PROXY:-localhost,127.0.0.1,::1}" || _da_rc=$?
+      [ "$_da_rc" = "60" ] && die "HTTPS 证书校验失败(curl 退出码 60，缺少 CA 证书或系统时间异常)。请先安装 ca-bundle / ca-certificates 或校准系统时间后重试。"
+      if [ "$_da_rc" = "0" ] && openbox_verify_download "$_da_out" "$_da_sha"; then
+        _da_ok=1
+      else
+        rm -f "$_da_out"
+        _da_rc=0
+        _download_watched_once "$_da_full" "$_da_out" "" "*" || _da_rc=$?
+        [ "$_da_rc" = "60" ] && die "HTTPS 证书校验失败(curl 退出码 60，缺少 CA 证书或系统时间异常)。请先安装 ca-bundle / ca-certificates 或校准系统时间后重试。"
+        if [ "$_da_rc" = "0" ] && openbox_verify_download "$_da_out" "$_da_sha"; then
+          _da_ok=1
+        fi
+      fi
+    elif [ "$_da_src" = "direct" ]; then
+      _da_rc=0
+      _download_watched_once "$_da_full" "$_da_out" "${http_proxy:-}" "${no_proxy:-}" || _da_rc=$?
+      [ "$_da_rc" = "60" ] && die "HTTPS 证书校验失败(curl 退出码 60，缺少 CA 证书或系统时间异常)。请先安装 ca-bundle / ca-certificates 或校准系统时间后重试。"
+      if [ "$_da_rc" = "0" ] && openbox_verify_download "$_da_out" "$_da_sha"; then
+        _da_ok=1
+      fi
+    else
+      _da_rc=0
+      _download_watched_once "$_da_full" "$_da_out" "" "*" || _da_rc=$?
+      [ "$_da_rc" = "60" ] && die "HTTPS 证书校验失败(curl 退出码 60，缺少 CA 证书或系统时间异常)。请先安装 ca-bundle / ca-certificates 或校准系统时间后重试。"
+      if [ "$_da_rc" = "0" ] && openbox_verify_download "$_da_out" "$_da_sha"; then
+        _da_ok=1
+      fi
+    fi
+    if [ "$_da_ok" = "1" ]; then
       openbox_adopt_source "$_da_src"
       return 0
     fi
+    rm -f "$_da_out"
     _da_prev=$(openbox_source_label "$_da_src")
+    IFS='
+'
   done
   IFS=$_da_ifs
   return 1
 }
 
-# ---------- 下载到临时目录(此时仍未触碰安装目录) ----------
+# ---------- 下载或校验本地包(此时仍未触碰安装目录) ----------
 # 目录放在安装根目录的同一持久化分区，避免把 106MB 压缩包塞进 /tmp tmpfs。
 ensure_tmp_parent
-TMP_DL=$(make_tmp_dir "$TMP_PARENT/.open-box-install") || die "无法在 $TMP_PARENT 下创建临时目录。"
-trap 'safe_rm_rf "$TMP_DL"' EXIT INT TERM
-
-if [ "$CHANNEL" = "mirror" ] && [ -z "$MIRROR_PREFIX" ]; then
-  select_builtin_mirror
+# 本地定制:下载前给出明确的容量诊断,避免把 53MB 包下载到只剩 39MB 的分区里
+# 才在 ~40MB 处报难以理解的 curl (23)。仅提醒,不阻断(与硬件限制取消策略一致)。
+_space_tmp=$(df -Pk "$TMP_PARENT" 2>/dev/null | awk 'END { print $4 }')
+_space_opt=$(df -Pk "$(dirname -- "$INSTALL_ROOT")" 2>/dev/null | awk 'END { print $4 }')
+case "$_space_tmp" in ''|*[!0-9]*) _space_tmp=999999 ;; esac
+case "$_space_opt" in ''|*[!0-9]*) _space_opt=999999 ;; esac
+if [ "$_space_tmp" -lt 60000 ] || [ "$_space_opt" -lt 140000 ]; then
+  warn "容量预警:临时目录 $TMP_PARENT 约 $(($_space_tmp / 1024))MB 可用,安装分区 $(dirname -- "$INSTALL_ROOT") 约 $(($_space_opt / 1024))MB 可用;v0.1.526 需下载约 53MB、解压约 134MB。空间不足将在下载末尾报 curl (23) 或解包失败。建议扩容 /opt 或挂载外部存储,并设置 OPENBOX_TMPDIR=<外部存储目录>。"
 fi
-if [ "$CHANNEL" = "mirror" ]; then
+TMP_DL=$(make_tmp_dir "$TMP_PARENT/.open-box-install") || die "无法在 $TMP_PARENT 下创建临时目录。"
+trap cleanup_install_dl EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+PACKAGE_PATH=""
+if [ -n "$LOCAL_PACKAGE" ]; then
+  info "使用本地安装包:${LOCAL_PACKAGE}"
+  if [ -f "${LOCAL_PACKAGE}.sha256" ]; then
+    info "校验本地 SHA256..."
+    valid_sha_file "${LOCAL_PACKAGE}.sha256" || die "本地校验文件格式无效:${LOCAL_PACKAGE}.sha256"
+    _local_want=$(awk 'NR==1{print $1}' "${LOCAL_PACKAGE}.sha256" 2>/dev/null | tr 'A-F' 'a-f')
+    _local_have=$(openbox_sha256 "$LOCAL_PACKAGE") || die "系统缺少 sha256sum/shasum，无法校验本地安装包完整性。"
+    if [ "$_local_have" != "$_local_want" ]; then
+      die "本地安装包校验失败(SHA256 不匹配)，已放弃安装，系统未做任何改动。"
+    fi
+    info "SHA256 校验通过。"
+  fi
+  if command -v gzip >/dev/null 2>&1 && ! gzip -t "$LOCAL_PACKAGE" >/dev/null 2>&1; then
+    die "本地安装包不是有效的 .tar.gz 压缩包(文件可能损坏或不完整):${LOCAL_PACKAGE}"
+  fi
+  _local_meta=""
+  if tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ] && [ ! -L "$TMP_DL/meta.json" ]; then
+    _local_meta="$TMP_DL/meta.json"
+  elif tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" ./meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ] && [ ! -L "$TMP_DL/meta.json" ]; then
+    _local_meta="$TMP_DL/meta.json"
+  elif command -v busybox >/dev/null 2>&1 && busybox tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ] && [ ! -L "$TMP_DL/meta.json" ]; then
+    _local_meta="$TMP_DL/meta.json"
+  elif command -v busybox >/dev/null 2>&1 && busybox tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" ./meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ] && [ ! -L "$TMP_DL/meta.json" ]; then
+    _local_meta="$TMP_DL/meta.json"
+  fi
+  [ -n "$_local_meta" ] || die "本地安装包缺少 meta.json，不是有效的 Open-Box 路由器安装包:${LOCAL_PACKAGE}"
+  _pkg_arch=$(sed -n 's/.*"arch" *: *"\([^"]*\)".*/\1/p' "$_local_meta" 2>/dev/null | head -n 1)
+  [ -n "$_pkg_arch" ] || die "无法从本地安装包的 meta.json 读取目标架构:${LOCAL_PACKAGE}"
+  if [ "$_pkg_arch" != "$ARCH" ]; then
+    die "本地安装包架构不匹配:包内为 ${_pkg_arch}，当前设备为 ${ARCH}(${RAW_ARCH})。请使用对应架构的完整安装包。"
+  fi
+  _pkg_list=$(tar -tzf "$LOCAL_PACKAGE" 2>/dev/null || { command -v busybox >/dev/null 2>&1 && busybox tar -tzf "$LOCAL_PACKAGE" 2>/dev/null; } || true)
+  if ! printf '%s\n' "$_pkg_list" | grep -Eq '^(\./)?bin/sing-box$' || \
+     ! printf '%s\n' "$_pkg_list" | grep -Eq '^(\./)?panel/server/resources/geodata/'; then
+    die "本地安装包不完整（缺少内核 bin/sing-box 或 Geo 数据，可能是差异更新组件包 -app/-kernel/-geo.tar.gz）。请使用完整安装包 open-box-<版本>-linux-${ARCH}.tar.gz。"
+  fi
+  PACKAGE_PATH="$LOCAL_PACKAGE"
+else
   resolve_latest_tag_now
   set_asset_urls
-fi
 
-# releases/latest/download/<资产> 是会动的指针:正文与 .sha256 是两次请求,中间只要
-# 发布了新版本,就会拿到"旧正文 + 新校验和",校验失败但两个文件其实都没坏(update.sh
-# 里有同一段说明,那边是真机上实际踩到的)。正文前后各取一次校验和,不一致就重下。
-_dl_round=0
-while :; do
-  _dl_round=$((_dl_round + 1))
-  if [ -n "$OPENBOX_LOCAL_ASSET" ]; then
-    # 离线模式:从本地复制包与校验和,不改 ASSET(校验文件名与包内记录一致)
-    cp "$OPENBOX_LOCAL_ASSET" "$TMP_DL/$ASSET" || die "复制本地安装包失败:$OPENBOX_LOCAL_ASSET"
-    cp "$OPENBOX_LOCAL_ASSET.sha256" "$TMP_DL/$ASSET.sha256" || die "复制本地校验文件失败"
-    info "已载入本地发布包:$ASSET"
-    break
+  # releases/latest/download/<资产> 是会动的指针:正文与 .sha256 是两次请求,中间只要
+  # 发布了新版本,就会拿到"旧正文 + 新校验和",校验失败但两个文件其实都没坏。
+  _dl_round=0
+  while :; do
+    _dl_round=$((_dl_round + 1))
+    fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256.pre" sha || die "下载校验文件失败:$SHA_URL"
+    _expected_sha=$(awk 'NR==1{print $1}' "$TMP_DL/$ASSET.sha256.pre" 2>/dev/null | tr 'A-F' 'a-f')
+    info "下载发布包:$ASSET"
+    download_asset "$ASSET_URL" "$TMP_DL/$ASSET" "$_expected_sha" || die "下载安装包失败(已尝试所有可用来源):$ASSET_URL"
+    fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256" sha || die "下载校验文件失败:$SHA_URL"
+    cmp -s "$TMP_DL/$ASSET.sha256.pre" "$TMP_DL/$ASSET.sha256" && break
+    [ "$_dl_round" -ge 3 ] && die "连续三次在下载过程中赶上新版本发布,已放弃安装,系统未做任何改动。稍后重试即可。"
+    info "下载期间发布了更新的版本,重新下载最新的安装包..."
+  done
+
+  # ---------- 校验(通过之前绝不允许写 /opt) ----------
+  if command -v sha256sum >/dev/null 2>&1; then
+    SHA_TOOL="sha256sum"
+    SHA_ARGS="-c"
+  elif command -v shasum >/dev/null 2>&1; then
+    SHA_TOOL="shasum"
+    SHA_ARGS="-a 256 -c"
+  else
+    die "系统缺少 sha256sum/shasum,无法校验安装包完整性。"
   fi
-  fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256.pre" || die "下载校验文件失败:$SHA_URL"
-  info "下载发布包:$ASSET(约 72-76MB,慢速网络需几分钟,静默无进度属正常,请勿中断)"
-  download_asset "$ASSET_URL" "$TMP_DL/$ASSET" || die "下载安装包失败(内置镜像和直连都试过了):$ASSET_URL"
-  fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256" || die "下载校验文件失败:$SHA_URL"
-  cmp -s "$TMP_DL/$ASSET.sha256.pre" "$TMP_DL/$ASSET.sha256" && break
-  [ "$_dl_round" -ge 3 ] && die "连续三次在下载过程中赶上新版本发布,已放弃安装,系统未做任何改动。稍后重试即可。"
-  info "下载期间发布了更新的版本,重新下载最新的安装包..."
-done
 
-# ---------- 校验(通过之前绝不允许写 /opt) ----------
-if command -v sha256sum >/dev/null 2>&1; then
-  SHA_TOOL="sha256sum"
-  SHA_ARGS="-c"
-elif command -v shasum >/dev/null 2>&1; then
-  SHA_TOOL="shasum"
-  SHA_ARGS="-a 256 -c"
-else
-  die "系统缺少 sha256sum/shasum,无法校验安装包完整性。"
+  info "校验 SHA256..."
+  # 下面这行故意不给 $SHA_ARGS 加引号:shasum 分支需要拆成两个参数(-a 256),
+  # 引号会把它们粘成一个非法参数。
+  if ! ( cd "$TMP_DL" && $SHA_TOOL $SHA_ARGS "$ASSET.sha256" >/dev/null ); then
+    die "安装包校验失败(SHA256 不匹配),已放弃安装,系统未做任何改动。"
+  fi
+  info "校验通过。"
+  PACKAGE_PATH="$TMP_DL/$ASSET"
 fi
-
-info "校验 SHA256..."
-# 下面这行故意不给 $SHA_ARGS 加引号:shasum 分支需要拆成两个参数(-a 256),
-# 引号会把它们粘成一个非法参数。
-if ! ( cd "$TMP_DL" && $SHA_TOOL $SHA_ARGS "$ASSET.sha256" >/dev/null ); then
-  die "安装包校验失败(SHA256 不匹配),已放弃安装,系统未做任何改动。"
-fi
-info "校验通过。"
 
 # ---------- 铺装(校验通过后才允许写 /opt) ----------
 mkdir -p "$INSTALL_ROOT" || die "无法创建 $INSTALL_ROOT(权限不足?)。"
-if ! extract_tgz "$TMP_DL/$ASSET" "$INSTALL_ROOT"; then
+if ! extract_tgz "$PACKAGE_PATH" "$INSTALL_ROOT"; then
   # 解包失败:清理刚解出来的半成品,但保留可能存在的 data/(见 check_existing_install)。
   for entry in "$INSTALL_ROOT"/*; do
     [ -e "$entry" ] || continue
@@ -1196,7 +1815,7 @@ openbox_node_smoke() {
   _ob_root="${1:-$INSTALL_ROOT}"
   _ob_preload_file="$INSTALL_ROOT/data/node-preload"
   [ -x "$_ob_root/node/bin/node" ] || { echo "缺少 $_ob_root/node/bin/node"; return 1; }
-  _ob_out=$(openbox_node_try "$_ob_root" "")
+  _ob_out=$(openbox_node_try "$_ob_root" "") || true
   if [ "$_ob_out" = "ok" ]; then
     rm -f "$_ob_preload_file"
     return 0
@@ -1272,11 +1891,6 @@ if ! _ob_panel_err=$(openbox_panel_smoke "$INSTALL_ROOT"); then
 fi
 
 mkdir -p "$INSTALL_ROOT/data" || die "无法创建 $INSTALL_ROOT/data。"
-if [ "$CHANNEL" = "mirror" ]; then
-  printf 'mirror\n%s\n' "$MIRROR_PREFIX" > "$INSTALL_ROOT/data/channel"
-else
-  printf 'direct\n' > "$INSTALL_ROOT/data/channel"
-fi
 
 # 面板端口落盘:init 脚本启动面板时读它(没有这个文件的老机器继续用 2026)
 mkdir -p "$INSTALL_ROOT/data" || die "无法创建 $INSTALL_ROOT/data。"
@@ -1358,6 +1972,39 @@ fi
 # procd 服务的返回码不总是可靠(见 openwrt/initd/openbox 注释),这里不把非零当作
 # 致命错误处理,只提醒用户自行确认面板是否可访问。
 "$PANEL_SVC" start || warn "面板启动命令返回了非零状态,请稍后访问面板地址确认;如不可用${RETRY_HINT}。"
+
+# ---- openbox-mirror-fixup:start ----
+# 发行包内的命令行工具/update.sh/LuCI 视图仍写着上游仓库地址;解包后把本机这些
+# 部署脚本的仓库地址指向镜像仓库,保证面板与 CLI 的「检查更新」不依赖上游。
+# 仅修改本机部署脚本/页面,不改动二进制与法律文件(LICENSE 第 2 条允许)。
+openbox_mirror_fixup() {
+  _omf_old="liandu2024/Open-Box"
+  _omf_new="${OPENBOX_REPO:-tools-lfre/Open-Box}"
+  [ "$_omf_new" = "$_omf_old" ] && return 0
+  _omf_files="
+    update.sh
+    uninstall.sh
+    openwrt/bin/open-box
+    debian/bin/open-box
+    openwrt/luci/htdocs/luci-static/resources/view/openbox/main.js
+    debian/systemd/openbox.service
+    debian/systemd/openbox-panel.service
+  "
+  _omf_n=0
+  for _omf_rel in $_omf_files; do
+    _omf_p="$INSTALL_ROOT/$_omf_rel"
+    [ -f "$_omf_p" ] || continue
+    if grep -q "$_omf_old" "$_omf_p" 2>/dev/null; then
+      sed -i "s|$_omf_old|$_omf_new|g" "$_omf_p" 2>/dev/null || true
+      _omf_n=$((_omf_n + 1))
+    fi
+  done
+  [ "$_omf_n" -gt 0 ] && info "已将 $_omf_n 个本机部署脚本的仓库地址指向 $_omf_new"
+  return 0
+}
+# ---- openbox-mirror-fixup:end ----
+# 本地定制:修正调用顺序(必须先定义再调用,否则 BusyBox ash 报 command not found 且本机修正不执行)
+openbox_mirror_fixup
 
 # ---------- 完成 ----------
 # 文件和服务都铺好了:之后再出什么事都不撤(面板没起来只是提示,见上)
