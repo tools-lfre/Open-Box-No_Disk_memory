@@ -475,7 +475,7 @@ check_storage() {
     warn_blocking "可用存储低于建议值" \
       "约 $((kb / 1024))MB 可用" \
       "建议至少 $((MIN_FREE_KB / 1024))MB 可用空间" \
-      "v0.1.526 arm64 完整包压缩约 55.6MB、解压约 133.7MB;空间不足时下载会在约 40MB 处报 curl (23) 或解包报 No space left on device。低存储设备请执行 scripts/install-low-storage.sh 安装 slim 精简包(压缩 32.3MB、解压 76.4MB,运行目录在 /tmp);或扩容 /opt(extroot/U 盘)并把 OPENBOX_TMPDIR 指向有空间的目录;失败不会破坏现有数据。"
+      "v0.1.526 arm64 完整包压缩约 55.6MB、解压约 133.7MB;空间不足时下载会在约 40MB 处报 curl (23) 或解包报 No space left on device。低存储设备请直接执行 curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/install-low-storage.sh | sh 安装 slim 精简包(压缩 32.3MB、解压 76.4MB,运行目录在 /tmp);或扩容 /opt(extroot/U 盘)并把 OPENBOX_TMPDIR 指向有空间的目录;失败不会破坏现有数据。"
   fi
 }
 
@@ -1641,7 +1641,7 @@ _space_opt=$(df -Pk "$(dirname -- "$INSTALL_ROOT")" 2>/dev/null | awk 'END { pri
 case "$_space_tmp" in ''|*[!0-9]*) _space_tmp=999999 ;; esac
 case "$_space_opt" in ''|*[!0-9]*) _space_opt=999999 ;; esac
 if [ "$_space_tmp" -lt 60000 ] || [ "$_space_opt" -lt 140000 ]; then
-  warn "容量预警:临时目录 $TMP_PARENT 约 $(($_space_tmp / 1024))MB 可用,安装分区 $(dirname -- "$INSTALL_ROOT") 约 $(($_space_opt / 1024))MB 可用;v0.1.526 完整包需下载约 55.6MB、解压约 133.7MB。空间不足将在下载末尾报 curl (23) 或解包失败。低存储设备请执行 scripts/install-low-storage.sh 安装 slim 精简包(32.3MB/解压 76.4MB,运行目录在 /tmp);或扩容 /opt 并设置 OPENBOX_TMPDIR=<外部存储目录>。"
+  warn "容量预警:临时目录 $TMP_PARENT 约 $(($_space_tmp / 1024))MB 可用,安装分区 $(dirname -- "$INSTALL_ROOT") 约 $(($_space_opt / 1024))MB 可用;v0.1.526 完整包需下载约 55.6MB、解压约 133.7MB。空间不足将在下载末尾报 curl (23) 或解包失败。低存储设备请直接执行 curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/install-low-storage.sh | sh 安装 slim 精简包(32.3MB/解压 76.4MB,运行目录在 /tmp);或扩容 /opt 并设置 OPENBOX_TMPDIR=<外部存储目录>。"
 fi
 TMP_DL=$(make_tmp_dir "$TMP_PARENT/.open-box-install") || die "无法在 $TMP_PARENT 下创建临时目录。"
 trap cleanup_install_dl EXIT
