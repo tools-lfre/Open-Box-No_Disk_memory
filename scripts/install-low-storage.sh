@@ -112,4 +112,5 @@ fi
 if [ "$RESTORE_ONLY" = "0" ]; then
   log "完成。面板地址: http://<路由器IP>:3036"
   log "注意:运行目录在内存盘,重启后由 openbox-ramrestore 从 /overlay 本地包自动恢复;配置保存在 $PERSIST_DIR/data。请勿使用面板一键升级(会下载完整包导致空间不足)。"
+  log "一键卸载(含离线包与开机恢复): curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/uninstall-low-storage.sh | sh"
 fi
