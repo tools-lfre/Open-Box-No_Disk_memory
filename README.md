@@ -23,6 +23,15 @@ curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/in
 3. **运行目录在内存盘（`/tmp` tmpfs）**：占约 76.4MB RAM，重启时服务短暂中断后由 `openbox-ramrestore` 离线恢复；配置保存在 `/overlay/open-box-low/data` 不丢。
 4. **仅适用于 3_6_0-v6 这类低存储低内存设备**：大存储设备请用下方的普通安装命令（`install.sh`）。
 
+**独立资产保障（原作者删库也能完整使用）**
+
+- 全部所需资产已完整托管在你自己的两个仓库，不依赖 `liandu2024/Open-Box` 的任何文件或链接：
+  - 主仓库 `tools-lfre/Open-Box` 的 `v0.1.526` Release：精简包、`.sha256`、补丁版 `install.sh` / `update.sh` / `uninstall.sh` / `install-low-storage.sh` 与总校验清单 `3_6_0-v6-ASSETS.sha256`。
+  - 独立镜像 `tools-lfre/Open-Box-No_Disk_memory` 的 `3_6_0-v6-slim-v0.1.526` Release：上述 7 个文件的完整副本。
+- 精简包直链：`https://github.com/tools-lfre/Open-Box/releases/download/v0.1.526/open-box-v0.1.526-linux-arm64-slim.tar.gz`，SHA256 `365c4065172e4174dff07b8f390d1e1724861b17529662b64d2014ba557e7cef`；其余文件校验值见 `3_6_0-v6-ASSETS.sha256`。
+- 安装后的开机恢复由 `/etc/init.d/openbox-ramrestore` 直接解包 `/overlay/open-box-low` 中的本地精简包，**全程离线**，不需要访问 GitHub 或原作者仓库。
+- 若首次安装时 `raw.githubusercontent.com` 不可达，`install-low-storage.sh` 会自动回退从本仓库 Release 的 `install.sh` 资产获取安装器。
+
 ---
 
 
