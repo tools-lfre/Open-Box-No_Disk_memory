@@ -31,7 +31,7 @@ case "$_mem_kb" in ''|*[!0-9]*) _mem_kb=0 ;; esac
 [ "$_tmp_kb" -ge 90000 ] || fail "/tmp 可用约 $(($_tmp_kb / 1024))MB,v0.1.526 slim 解压需约 76.4MB(建议 90MB+)。"
 [ "$_ov_kb" -ge 36000 ] || fail "/overlay 可用约 $(($_ov_kb / 1024))MB,精简包 32.3MB + 持久化配置需至少 36MB。"
 _min_mem="${OPENBOX_LOW_MIN_MEM:-95000}"
-[ "$_mem_kb" -ge "$_min_mem" ] || fail "可用内存约 $(($_mem_kb / 1024))MB:/tmp 是内存盘,写入 76.4MB 会直接消耗 RAM,需至少 $(($_min_mem / 1024))MB 可用内存。可先停用 homeproxy 等非必要服务释放内存,或用 OPENBOX_LOW_MIN_MEM=90000 强制继续(内存不足可能导致面板被 OOM 杀掉)。"
+[ "$_mem_kb" -ge "$_min_mem" ] || fail "可用内存约 $(($_mem_kb / 1024))MB(当前 ${_mem_kb}KB):/tmp 是内存盘,写入 76.4MB 会直接消耗 RAM,需至少 $(($_min_mem / 1024))MB 可用内存。可先停用 homeproxy 等非必要服务或重启路由释放内存(查看:free -m);仍要强行继续可用 OPENBOX_LOW_MIN_MEM=78000 覆盖阈值(需小于当前可用 ${_mem_kb}KB;内存不足可能导致面板被 OOM 杀掉)。"
 
 # 小脚本优先直连 raw.githubusercontent.com(gh-proxy 可能缓存旧版本)
 fetch() {
