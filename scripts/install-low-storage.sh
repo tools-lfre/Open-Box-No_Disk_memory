@@ -15,7 +15,14 @@ RESTORE_ONLY=0
 [ "${1:-}" = "--restore" ] && RESTORE_ONLY=1
 
 log() { echo "[open-box-low] $*"; }
-fail() { echo "[open-box-low] 错误: $*" >&2; exit 1; }
+fail() {
+  # curl | sh 时脚本提前退出会让 curl 写管道收到 SIGPIPE,看起来多报一行
+  # "curl: (23) Failure writing output to destination";把 stdin 剩余内容读掉再退出
+  # 可让报错干净(终端交互运行时不读,避免卡住)。
+  [ -t 0 ] || cat >/dev/null 2>&1 || true
+  echo "[open-box-low] 错误: $*" >&2
+  exit 1
+}
 
 if [ "$TAG" != "v0.1.526" ]; then
   fail "精简包目前仅提供 v0.1.526,当前指定:$TAG"
@@ -28,8 +35,23 @@ _mem_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null | head -n 
 case "$_tmp_kb" in ''|*[!0-9]*) _tmp_kb=0 ;; esac
 case "$_ov_kb" in ''|*[!0-9]*) _ov_kb=0 ;; esac
 case "$_mem_kb" in ''|*[!0-9]*) _mem_kb=0 ;; esac
+# 上次卸载残留的离线包(旧版网页卸载只删 /opt/open-box,把离线包留在 /overlay/open-box-low)
+# 会让 /overlay 不足 36MB 而预检失败:重装前自动删掉旧离线包与校验文件(保留 data/)再重算空间。
+if [ "$_ov_kb" -lt 36000 ] && [ -d "$PERSIST_DIR" ]; then
+  _old=0
+  for _f in "$PERSIST_DIR"/open-box-*.tar.gz; do
+    [ -f "$_f" ] || continue
+    rm -f "$_f" "$_f.sha256" 2>/dev/null || true
+    _old=1
+  done
+  if [ "$_old" = "1" ]; then
+    _ov_kb=$(df -Pk /overlay 2>/dev/null | awk 'END{print $4}')
+    case "$_ov_kb" in ''|*[!0-9]*) _ov_kb=0 ;; esac
+    log "检测到上次卸载残留的离线包,已清理旧离线包与校验文件(保留 data/),/overlay 现有约 $(($_ov_kb / 1024))MB 可用"
+  fi
+fi
 [ "$_tmp_kb" -ge 90000 ] || fail "/tmp 可用约 $(($_tmp_kb / 1024))MB,v0.1.526 slim 解压需约 76.4MB(建议 90MB+)。"
-[ "$_ov_kb" -ge 36000 ] || fail "/overlay 可用约 $(($_ov_kb / 1024))MB,精简包 32.3MB + 持久化配置需至少 36MB。"
+[ "$_ov_kb" -ge 36000 ] || fail "/overlay 可用约 $(($_ov_kb / 1024))MB,精简包 32.3MB + 持久化配置需至少 36MB。可先执行专用卸载清理残留:curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/uninstall-low-storage.sh | sh"
 _min_mem="${OPENBOX_LOW_MIN_MEM:-95000}"
 [ "$_mem_kb" -ge "$_min_mem" ] || fail "可用内存约 $(($_mem_kb / 1024))MB(当前 ${_mem_kb}KB):/tmp 是内存盘,写入 76.4MB 会直接消耗 RAM,需至少 $(($_min_mem / 1024))MB 可用内存。可先停用 homeproxy 等非必要服务或重启路由释放内存(查看:free -m);仍要强行继续可用 OPENBOX_LOW_MIN_MEM=78000 覆盖阈值(需小于当前可用 ${_mem_kb}KB;内存不足可能导致面板被 OOM 杀掉)。"
 
