@@ -21,6 +21,11 @@ set -eu
 trap '' PIPE
 
 INSTALL_ROOT="/opt/open-box"
+# 3_6_0-v6 低存储专用安装(install-low-storage.sh)额外创建的持久目录与开机恢复 init;
+# 普通安装没有这两个路径,但低存储安装的全部 32MB 离线包就留在 /overlay/open-box-low,
+# 只删 /opt/open-box 会让 /overlay 白占 32MB 且重启时又被 openbox-ramrestore 解回内存盘。
+LOW_PERSIST_DIR="/overlay/open-box-low"
+LOW_RESTORE_INIT="/etc/init.d/openbox-ramrestore"
 # 进度文件:LuCI 页面轮询它看卸载走到哪一步(和 update.sh 的 openbox-update.status 同一套写法)。
 # stage 取值:starting / stopping / firewall / files / removing / done / failed
 STATUS_PATH="${TMPDIR:-/tmp}/openbox-uninstall.status"
@@ -133,6 +138,146 @@ openbox_pick_tmp_parent() {
 }
 # ---- openbox-tmp-parent:end ----
 
+# ---- openbox-clear-wan-rules:start ----
+# 这一段在 openwrt/initd/openbox、debian/bin/openbox-ctl、scripts/uninstall.sh、scripts/update.sh
+# 四份里逐字一致，由 panel/server/system/script-parity.test.mjs 守着同步。
+# 仅做无状态多 WAN 清理（按实际归属精准删除 Open-Box 受管策略路由：pref 801..863 且
+# fwmark 0x02000081..0x020000bf/0x020000ff lookup 5101..5163，以及 pref 899 且
+# fwmark 0x02000080/0x02000080 unreachable；不按优先级误删外部规则；清实际存在的
+# table 5101..5163、删 table inet openbox_wan、还原 /var/run/openbox-wan-sysctl.state
+# 中的 src_valid_mark 并删除状态文件）。
+openbox_clear_wan_rules() {
+  if command -v ip >/dev/null 2>&1; then
+    for _ob_fam in -4 -6; do
+      _ob_rules=$(ip "$_ob_fam" rule show 2>/dev/null || true)
+      _ob_del_specs=$(printf '%s\n' "$_ob_rules" | awk '
+        BEGIN { sc = 0; uc = 0 }
+        {
+          line = $0
+          sub(/^[ \t]+/, "", line)
+          colon = index(line, ":")
+          if (colon <= 1) next
+          pref_s = substr(line, 1, colon - 1)
+          if (pref_s !~ /^[0-9]+$/) next
+          pref = pref_s + 0
+          if (!((pref >= 801 && pref <= 863) || pref == 899)) next
+          body = substr(line, colon + 1)
+          sub(/^[ \t]+/, "", body)
+          sub(/[ \t]+$/, "", body)
+          n = split(body, tok, /[ \t]+/)
+          bad = 0; has_mark = 0; mark = -1; mask = -1; tbl = -1; act = ""
+          i = 1
+          while (i <= n) {
+            t = tolower(tok[i])
+            if (t == "from" || t == "to") {
+              if (i + 1 > n || tolower(tok[i + 1]) != "all") { bad = 1; break }
+              i += 2
+            } else if (t == "fwmark") {
+              if (has_mark || i + 1 > n) { bad = 1; break }
+              fm = tok[i + 1]
+              slash = index(fm, "/")
+              if (slash <= 1) { bad = 1; break }
+              for (p = 1; p <= 2; p++) {
+                hs = tolower(p == 1 ? substr(fm, 1, slash - 1) : substr(fm, slash + 1))
+                if (substr(hs, 1, 2) == "0x") hs = substr(hs, 3)
+                if (hs == "" || hs ~ /[^0-9a-f]/) { bad = 1; break }
+                hn = 0
+                for (j = 1; j <= length(hs); j++) {
+                  hn = hn * 16 + (index("0123456789abcdef", substr(hs, j, 1)) - 1)
+                }
+                if (p == 1) mark = hn
+                else mask = hn
+              }
+              if (bad) break
+              has_mark = 1
+              i += 2
+            } else if (t == "lookup" || t == "table") {
+              if (tbl != -1 || i + 1 > n || tok[i + 1] !~ /^[0-9]+$/) { bad = 1; break }
+              tbl = tok[i + 1] + 0
+              if (act == "") act = "table"
+              else if (act != "table") { bad = 1; break }
+              i += 2
+            } else if (t == "unreachable") {
+              if (act != "") { bad = 1; break }
+              act = "unreachable"
+              i += 1
+            } else {
+              bad = 1; break
+            }
+          }
+          if (bad || !has_mark) next
+          if (pref >= 801 && pref <= 863 && act == "table" && mark >= 33554561 && mark <= 33554623 && mask == 33554687 && tbl >= 5101 && tbl <= 5163) {
+            slot_out[++sc] = sprintf("%d 0x%08x/0x%08x lookup %d", pref, mark, mask, tbl)
+          } else if (pref == 899 && act == "unreachable" && tbl == -1 && mark == 33554560 && mask == 33554560) {
+            unreach_out[++uc] = sprintf("%d 0x%08x/0x%08x unreachable", pref, mark, mask)
+          }
+        }
+        END {
+          for (i = 1; i <= uc; i++) print unreach_out[i]
+          for (i = sc; i >= 1; i--) print slot_out[i]
+        }
+      ' 2>/dev/null || true)
+      if [ -n "$_ob_del_specs" ]; then
+        printf '%s\n' "$_ob_del_specs" | while IFS=' ' read -r _ob_pref _ob_fwmark _ob_act _ob_tbl; do
+          [ -n "$_ob_pref" ] && [ -n "$_ob_fwmark" ] && [ -n "$_ob_act" ] || continue
+          if [ "$_ob_act" = "unreachable" ]; then
+            ip "$_ob_fam" rule del pref "$_ob_pref" fwmark "$_ob_fwmark" unreachable >/dev/null 2>&1 || true
+          elif [ "$_ob_act" = "lookup" ] && [ -n "$_ob_tbl" ]; then
+            ip "$_ob_fam" rule del pref "$_ob_pref" fwmark "$_ob_fwmark" lookup "$_ob_tbl" >/dev/null 2>&1 || true
+          fi
+        done
+      fi
+      _ob_routes=$(ip "$_ob_fam" route show table all 2>/dev/null || true)
+      _ob_tables=$(printf '%s\n%s\n' "$_ob_del_specs" "$_ob_routes" | awk '{
+        for (i = 1; i < NF; i++) {
+          if (($i == "table" || $i == "lookup") && $(i + 1) ~ /^[0-9]+$/) {
+            t = $(i + 1) + 0
+            if (t >= 5101 && t <= 5163 && !seen[t]++) print t
+          }
+        }
+      }' 2>/dev/null || true)
+      if [ -n "$_ob_tables" ]; then
+        printf '%s\n' "$_ob_tables" | while IFS= read -r _ob_tbl; do
+          [ -n "$_ob_tbl" ] || continue
+          ip "$_ob_fam" route flush table "$_ob_tbl" >/dev/null 2>&1 || true
+        done
+      fi
+    done
+  fi
+  if command -v nft >/dev/null 2>&1; then
+    nft delete table inet openbox_wan >/dev/null 2>&1 || true
+  fi
+  _ob_sysctl_state="${OPENBOX_WAN_SYSCTL_STATE:-/var/run/openbox-wan-sysctl.state}"
+  if [ -f "$_ob_sysctl_state" ] && [ ! -L "$_ob_sysctl_state" ]; then
+    _ob_proc_root="${OPENBOX_PROC_SYS_NET_IPV4_CONF:-/proc/sys/net/ipv4/conf}"
+    while IFS= read -r _ob_line || [ -n "$_ob_line" ]; do
+      case "$_ob_line" in
+        *=0|*=1) ;;
+        *) continue ;;
+      esac
+      _ob_iface="${_ob_line%=*}"
+      _ob_val="${_ob_line##*=}"
+      case "$_ob_iface" in
+        ''|.|..|*[!A-Za-z0-9_.@-]*) continue ;;
+      esac
+      [ "${#_ob_iface}" -le 15 ] || continue
+      if [ -w "${_ob_proc_root}/${_ob_iface}/src_valid_mark" ]; then
+        printf '%s\n' "$_ob_val" > "${_ob_proc_root}/${_ob_iface}/src_valid_mark" 2>/dev/null || true
+      elif command -v sysctl >/dev/null 2>&1; then
+        case "$_ob_iface" in
+          *.*) sysctl -q -w "net/ipv4/conf/${_ob_iface}/src_valid_mark=${_ob_val}" >/dev/null 2>&1 || true ;;
+          *) sysctl -q -w "net.ipv4.conf.${_ob_iface}.src_valid_mark=${_ob_val}" >/dev/null 2>&1 || true ;;
+        esac
+      fi
+    done < "$_ob_sysctl_state"
+  fi
+  if [ -e "$_ob_sysctl_state" ] || [ -L "$_ob_sysctl_state" ]; then
+    rm -f "$_ob_sysctl_state" 2>/dev/null || true
+  fi
+  return 0
+}
+# ---- openbox-clear-wan-rules:end ----
+
 drain_stdin() {
   [ -t 0 ] && return 0
   # 必须有时间上限:stdin 是一个"开着但永远不来数据也不关"的管道时(从别的脚本里调、
@@ -160,7 +305,9 @@ usage() {
   cat <<'EOF'
 用法: sh uninstall.sh [--purge] [--detach]
 
-  --purge     同时删除 /opt/open-box/data(数据库、订阅、规则集等)。默认保留。
+  --purge     同时删除 /opt/open-box/data、低存储离线包与 /overlay/open-box-low/data。默认保留。
+              3_6_0-v6 低存储安装额外残留的 /etc/init.d/openbox-ramrestore 与
+              /overlay/open-box-low/*.tar.gz(.sha256) 无论是否 --purge 都会清理。
   --detach    交给后台进程执行,自己立即返回;进度写进
               /tmp/openbox-uninstall.status,输出写进同名 .log。
   -h, --help  显示本帮助
@@ -245,8 +392,8 @@ ENV_REPORT_ON=1
 check_root
 detect_platform
 
-if [ ! -e "$INSTALL_ROOT" ]; then
-  info "未检测到 Open-Box 安装($INSTALL_ROOT 不存在),无需卸载。"
+if [ ! -e "$INSTALL_ROOT" ] && [ ! -e "$LOW_PERSIST_DIR" ] && [ ! -e "$LOW_RESTORE_INIT" ]; then
+  info "未检测到 Open-Box 安装($INSTALL_ROOT、$LOW_PERSIST_DIR 均不存在),无需卸载。"
   exit 0
 fi
 
@@ -256,7 +403,9 @@ fi
 # 「XHR request timed out」,后台却把整个安装删干净了。所以这里加一道与页面无关的兜底:父进程
 # 是 rpcd 就当作带了 --detach。这样旧页面拿到的是一个秒回的成功结果,不会再报超时;SSH 下跑
 # (父进程是 shell)行为完全不变,交互问"data 留不留"照旧。
-if [ "$DETACH" = "0" ] && [ "$(cat "/proc/$PPID/comm" 2>/dev/null)" = "rpcd" ]; then
+if [ "${OPENBOX_FROM_OPKG:-0}" = "1" ]; then
+  DETACH=0
+elif [ "$DETACH" = "0" ] && [ "$(cat "/proc/$PPID/comm" 2>/dev/null)" = "rpcd" ]; then
   DETACH=1
 fi
 
@@ -317,6 +466,13 @@ fi
 # ---------- 卸载独有的系统清理:移除面板放行规则 ----------
 info "移除防火墙规则..."
 write_status firewall ""
+# A stopped core keeps only its TUN DNS egress guard for stale DNAT sessions.
+# Complete uninstall removes the remaining owned table as well.
+openbox_clear_wan_rules
+if command -v nft >/dev/null 2>&1; then
+  nft delete table inet openbox >/dev/null 2>&1 || true
+  nft delete table inet openbox_dns_transition >/dev/null 2>&1 || true
+fi
 if command -v uci >/dev/null 2>&1; then
   # 面板放行、内核 DNS 入站放行、v6 拦截,以及共享网络从 WAN 放行的各服务器端口
   # (firewall.openbox_srv_*)——都是我们写的,一个不留;留着的话以后任何服务占了
@@ -324,6 +480,7 @@ if command -v uci >/dev/null 2>&1; then
   uci -q delete firewall.openbox_panel || true
   uci -q delete firewall.openbox_dns || true
   uci -q delete firewall.openbox_tun_forward || true
+  uci -q delete firewall.openbox_tun_docker_forward || true
   uci -q delete firewall.openbox_tun_input || true
   uci -q delete firewall.openbox_v6block || true
   for _ob_rule in $(uci -q show firewall 2>/dev/null | sed -n 's/^firewall\.\(openbox_srv_[A-Za-z0-9_]*\)=rule$/\1/p'); do
@@ -356,6 +513,7 @@ rm -f /www/luci-static/resources/view/openbox/main.js /www/luci-static/resources
 # 用 rmdir 而不是 rm -rf——只在确实空了的时候删,避免误伤别人的东西。
 rmdir /www/luci-static/resources/view/openbox 2>/dev/null || true
 rm -f /usr/share/luci/menu.d/luci-app-openbox.json
+rm -f /usr/lib/lua/luci/controller/openbox_compat.lua
 rm -f /usr/share/rpcd/acl.d/luci-app-openbox.json
 # 命令行 open-box:只删我们自己建的那个软链接,别人放在那里的真文件不动
 [ -L /usr/bin/open-box ] && rm -f /usr/bin/open-box
@@ -373,7 +531,7 @@ rm -rf /tmp/luci-*cache* 2>/dev/null || true
 # 才知道;所以直接尝试重定向,并且必须放在 if 的测试位置上,这样即使打开失败,
 # set -e 也不会把整个脚本杀掉(杀掉的话就会停在"服务已停、文件已删,但数据目录
 # 还没处理"的半吊子状态)。
-if [ "$PURGE" -eq 0 ] && [ -e "$INSTALL_ROOT/data" ]; then
+if [ "$PURGE" -eq 0 ] && [ "${OPENBOX_FROM_OPKG:-0}" != "1" ] && [ "${OPENBOX_UNINSTALL_NO_PROMPT:-0}" != "1" ] && [ -e "$INSTALL_ROOT/data" ]; then
   if printf '是否保留 %s/data(数据库、订阅、规则集等)?[Y/n] ' "$INSTALL_ROOT" > /dev/tty 2>/dev/null; then
     if read -r ans < /dev/tty 2>/dev/null; then
       case "$ans" in
@@ -402,13 +560,59 @@ else
   # OOM-kill)可能残留 "$INSTALL_ROOT/.update-stage.<pid>"(约 200MB,见
   # update.sh 里 cleanup_stale_stage_dirs 的说明)。这里显式清掉,避免用户以为
   # "已卸载、只留了 data/" 但其实还藏着一个隐藏大目录。
-  for entry in "$INSTALL_ROOT"/.update-stage.*; do
+  for entry in "$INSTALL_ROOT"/.update-stage.* "$INSTALL_ROOT/.update-tx"; do
     [ -e "$entry" ] || continue
     safe_rm_rf "$entry"
   done
   echo ""
   echo "Open-Box 已卸载,数据保留在 $INSTALL_ROOT/data。"
   echo "如需完全删除,请重新执行: sh uninstall.sh --purge"
+fi
+
+# ---------- 3_6_0-v6 低存储安装残留:开机恢复 init 与 /overlay/open-box-low ----------
+# install-low-storage.sh 把离线包(.tar.gz + .sha256)和 data/ 放在 $LOW_PERSIST_DIR,
+# 并创建 $LOW_RESTORE_INIT 做开机离线恢复;这两处不在 /opt/open-box 下,必须单独清理,
+# 否则卸载后 /overlay 仍被 32MB 离线包占满,重启时还会被恢复脚本重新解包。
+if [ -e "$LOW_RESTORE_INIT" ] || [ -e "$LOW_PERSIST_DIR" ]; then
+  info "清理 3_6_0-v6 低存储残留($LOW_RESTORE_INIT、$LOW_PERSIST_DIR)..."
+  if [ -x "$LOW_RESTORE_INIT" ]; then
+    "$LOW_RESTORE_INIT" stop >/dev/null 2>&1 || true
+    "$LOW_RESTORE_INIT" disable >/dev/null 2>&1 || true
+  fi
+  rm -f "$LOW_RESTORE_INIT" /etc/rc.d/?*openbox-ramrestore 2>/dev/null || true
+  if [ -e "$LOW_PERSIST_DIR" ]; then
+    if [ "$PURGE" -eq 1 ]; then
+      safe_rm_rf "$LOW_PERSIST_DIR"
+    else
+      # 默认保留 data/(数据库、订阅、规则集),只删离线包与校验文件
+      for _low_entry in "$LOW_PERSIST_DIR"/*; do
+        [ -e "$_low_entry" ] || continue
+        [ "$(basename -- "$_low_entry")" = "data" ] && continue
+        safe_rm_rf "$_low_entry"
+      done
+      for _low_entry in "$LOW_PERSIST_DIR"/.open-box-*; do
+        [ -e "$_low_entry" ] || continue
+        safe_rm_rf "$_low_entry"
+      done
+    fi
+  fi
+  # /opt/open-box 是指向 /tmp/open-box 的软链,/tmp/open-box/data 又软链回
+  # $LOW_PERSIST_DIR/data:只删软链本身,绝不跟随软链删除持久化配置。
+  if [ -L "$INSTALL_ROOT" ]; then
+    rm -f -- "$INSTALL_ROOT"
+  fi
+  if [ -L /tmp/open-box/data ]; then
+    rm -f -- /tmp/open-box/data
+  fi
+  if [ -L /tmp/open-box ]; then
+    rm -f -- /tmp/open-box
+  elif [ -d /tmp/open-box ]; then
+    safe_rm_rf /tmp/open-box
+  fi
+  rm -f /tmp/open-box-install.sh 2>/dev/null || true
+  if [ "$PURGE" -eq 0 ]; then
+    echo "低存储版数据保留在 $LOW_PERSIST_DIR/data;完全清除请执行: sh uninstall.sh --purge"
+  fi
 fi
 
 # 安装/升级在断电或 OOM-kill 时可能来不及执行 EXIT trap，清理安装目录旁边留下的
@@ -418,6 +622,23 @@ for _tmp in ${UNINSTALL_TMP_PARENT:-$(dirname -- "$INSTALL_ROOT")}/.open-box-ins
   [ -e "$_tmp" ] || continue
   safe_rm_rf "$_tmp"
 done
+
+# 若本次安装来自 OpenWrt .ipk(opkg) 或 .apk(apk),同步清理包管理器登记状态,避免「系统 → 软件包」残留已安装幽灵项;
+# 从包管理器卸载脚本回调进入(OPENBOX_FROM_OPKG=1)时跳过,避免锁冲突和递归。
+# opkg 与 apk 分开独立检查(兼容 OpenWrt 25+ 同时存在 opkg 兼容包装脚本的场景);
+# apk-tools 会清洗子脚本环境变量,使用原生 --no-scripts 禁止重复触发 .pre-deinstall。
+if [ "$PLATFORM" = "openwrt" ] && [ "${OPENBOX_FROM_OPKG:-0}" != "1" ]; then
+  if command -v opkg >/dev/null 2>&1; then
+    if opkg status open-box 2>/dev/null | grep -Eq '^Status:.* installed([[:space:]]|$)'; then
+      OPENBOX_SKIP_OPKG_PRERM=1 opkg remove open-box >/dev/null 2>&1 || true
+    fi
+  fi
+  if command -v apk >/dev/null 2>&1; then
+    if apk info -e open-box >/dev/null 2>&1; then
+      apk del --no-scripts open-box >/dev/null 2>&1 || true
+    fi
+  fi
+fi
 
 # ---------- 不重启 rpcd ----------
 # 以前这里会 /etc/init.d/rpcd restart"让 LuCI 忘掉已删除的页面"。实测代价太大:LuCI 的登录
