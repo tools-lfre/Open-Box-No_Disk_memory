@@ -3,7 +3,7 @@
   <img src="docs/pic/logo.png" alt="Open-Box" height="72">
 </picture>
 
-## 3_6_0-v6 专用安装（v0.1.526 slim 单内核）
+## 3_6_0-v6 专用安装（v0.1.526 slim 单内核·无更新/无内核切换）
 
 > 本节为 **3_6_0-v6** 设备（约 41MB `/overlay`、144MB 可用内存）单独锁定的安装方式，与下方的普通完整包安装分开，请勿混用。
 
@@ -11,25 +11,25 @@
 curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/install-low-storage.sh | sh
 ```
 
-- 安装 **v0.1.526 slim 精简包**（32.3MB，解压 76.4MB）：包与 `.sha256` 持久保存在 `/overlay/open-box-low`，运行目录 `/tmp/open-box`，配置软链 `/overlay/open-box-low/data`，开机由 `/etc/init.d/openbox-ramrestore` 从本地包**离线**恢复，无需联网。
+- 安装 **3_6_0-v6 专用精简包**（32.2MB，解压 76.4MB，SHA256 `4af41ef7b71d4ce2754ad8b4ee6f4b6a2f51b878fcd8a5caeba24246840691d6`）：仅 sing-box 单内核；包与 `.sha256` 持久保存在 `/overlay/open-box-low`，运行目录 `/tmp/open-box`，配置软链 `/overlay/open-box-low/data`，开机由 `/etc/init.d/openbox-ramrestore` 从本地包**离线**恢复，无需联网。
 - 预检按本机锁定：`/overlay ≥ 36MB`、`/tmp ≥ 90MB`、`MemAvailable ≥ 95MB`（可用 `OPENBOX_LOW_MIN_MEM` 覆盖）；不满足时直接拦截，不会白下 55.6MB 完整包。
-- 小脚本请直连 `raw.githubusercontent.com`，不要从 `gh-proxy.com` 拉；脚本内部下载 32.3MB 包时优先直连、失败再回退镜像。
+- 小脚本请直连 `raw.githubusercontent.com`，不要从 `gh-proxy.com` 拉；脚本内部下载 32.2MB 包时优先直连、失败再回退镜像。
 - 完成后访问 `http://<路由器IP>:3036`。
 
 **相比完整包减少的功能（必读）**
 
-1. **仅 sing-box 单内核，不能切换 mihomo**：精简包只剔除 `bin/mihomo` 二进制（57.3MB），面板中「内核切换 → mihomo」不可用；sing-box 1.14.4、订阅/节点/分流/DNS/防火墙、GeoSite/GeoIP 数据、LuCI 与面板其余功能全部保留。
-2. **不支持面板「检查更新 / 一键升级」**：完整包 55.6MB 超过 `/overlay` 可用空间，一键升级会失败；需要重装请复用上方专用命令。
+1. **已删除「内核切换」**：设置页的内核菜单/页面与后端 `/api/openbox/kernel/switch`、`/switch/preflight`、`/mihomo` 全部移除，只保留 sing-box 单内核（不含 `bin/mihomo` 57.3MB），无法切换 mihomo；sing-box 1.14.4、订阅/节点/分流/DNS/防火墙、GeoSite/GeoIP 数据、LuCI 与面板其余功能全部保留，`/api/openbox/kernel/version` 只读查询保留。
+2. **已删除「检测更新 / 自动更新 / 一键升级」**：移除设置页 `checkUpgrade` / `autoUpgrade` / `upgradeUI` 开关、前端更新状态轮询与更新弹窗、后端 `/api/openbox/update/{check,run,cancel,status,notes}` 路由以及 `CheckAndRunAutoUpdate` 自动更新任务；不会联网检查版本，也不会触发升级。重装请复用上方专用命令。
 3. **运行目录在内存盘（`/tmp` tmpfs）**：占约 76.4MB RAM，重启时服务短暂中断后由 `openbox-ramrestore` 离线恢复；配置保存在 `/overlay/open-box-low/data` 不丢。
-4. **仅适用于 3_6_0-v6 这类低存储低内存设备**：大存储设备请用下方的普通安装命令（`install.sh`）。
+4. **仅适用于 3_6_0-v6 这类低存储低内存设备**：大存储设备请用下方的普通安装命令（`install.sh`），普通完整包仍保留原版功能。
 
 **独立资产保障（原作者删库也能完整使用）**
 
 - 全部所需资产已完整托管在你自己的两个仓库，不依赖 `liandu2024/Open-Box` 的任何文件或链接：
-  - 主仓库 `tools-lfre/Open-Box` 的 `v0.1.526` Release：精简包、`.sha256`、补丁版 `install.sh` / `update.sh` / `uninstall.sh` / `install-low-storage.sh` 与总校验清单 `3_6_0-v6-ASSETS.sha256`。
-  - 独立镜像 `tools-lfre/Open-Box-No_Disk_memory` 的 `3_6_0-v6-slim-v0.1.526` Release：上述 7 个文件的完整副本。
-- 精简包直链：`https://github.com/tools-lfre/Open-Box/releases/download/v0.1.526/open-box-v0.1.526-linux-arm64-slim.tar.gz`，SHA256 `365c4065172e4174dff07b8f390d1e1724861b17529662b64d2014ba557e7cef`；其余文件校验值见 `3_6_0-v6-ASSETS.sha256`。
-- 安装后的开机恢复由 `/etc/init.d/openbox-ramrestore` 直接解包 `/overlay/open-box-low` 中的本地精简包，**全程离线**，不需要访问 GitHub 或原作者仓库。
+  - 主仓库 `tools-lfre/Open-Box` 的 `v0.1.526` Release：3_6_0-v6 专用包、原 slim 包、各自 `.sha256`、补丁版 `install.sh` / `update.sh` / `uninstall.sh` / `install-low-storage.sh` 与总校验清单 `3_6_0-v6-ASSETS.sha256`。
+  - 独立镜像 `tools-lfre/Open-Box-No_Disk_memory` 的 `3_6_0-v6-slim-v0.1.526` Release：上述全部文件的完整副本。
+- 3_6_0-v6 专用包直链：`https://github.com/tools-lfre/Open-Box/releases/download/v0.1.526/open-box-v0.1.526-linux-arm64-slim-360v6.tar.gz`，SHA256 `4af41ef7b71d4ce2754ad8b4ee6f4b6a2f51b878fcd8a5caeba24246840691d6`；原 slim 包（`open-box-v0.1.526-linux-arm64-slim.tar.gz`，SHA256 `365c4065172e4174dff07b8f390d1e1724861b17529662b64d2014ba557e7cef`）保留用于回退；其余文件校验值见 `3_6_0-v6-ASSETS.sha256`。
+- 安装后的开机恢复由 `/etc/init.d/openbox-ramrestore` 直接解包 `/overlay/open-box-low` 中的本地专用包，**全程离线**，不需要访问 GitHub 或原作者仓库。
 - 若首次安装时 `raw.githubusercontent.com` 不可达，`install-low-storage.sh` 会自动回退从本仓库 Release 的 `install.sh` 资产获取安装器。
 
 ---
