@@ -3,6 +3,29 @@
   <img src="docs/pic/logo.png" alt="Open-Box" height="72">
 </picture>
 
+## 3_6_0-v6 专用安装（v0.1.526 slim 单内核）
+
+> 本节为 **3_6_0-v6** 设备（约 41MB `/overlay`、144MB 可用内存）单独锁定的安装方式，与下方的普通完整包安装分开，请勿混用。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/install-low-storage.sh | sh
+```
+
+- 安装 **v0.1.526 slim 精简包**（32.3MB，解压 76.4MB）：包与 `.sha256` 持久保存在 `/overlay/open-box-low`，运行目录 `/tmp/open-box`，配置软链 `/overlay/open-box-low/data`，开机由 `/etc/init.d/openbox-ramrestore` 从本地包**离线**恢复，无需联网。
+- 预检按本机锁定：`/overlay ≥ 36MB`、`/tmp ≥ 90MB`、`MemAvailable ≥ 95MB`（可用 `OPENBOX_LOW_MIN_MEM` 覆盖）；不满足时直接拦截，不会白下 55.6MB 完整包。
+- 小脚本请直连 `raw.githubusercontent.com`，不要从 `gh-proxy.com` 拉；脚本内部下载 32.3MB 包时优先直连、失败再回退镜像。
+- 完成后访问 `http://<路由器IP>:3036`。
+
+**相比完整包减少的功能（必读）**
+
+1. **仅 sing-box 单内核，不能切换 mihomo**：精简包只剔除 `bin/mihomo` 二进制（57.3MB），面板中「内核切换 → mihomo」不可用；sing-box 1.14.4、订阅/节点/分流/DNS/防火墙、GeoSite/GeoIP 数据、LuCI 与面板其余功能全部保留。
+2. **不支持面板「检查更新 / 一键升级」**：完整包 55.6MB 超过 `/overlay` 可用空间，一键升级会失败；需要重装请复用上方专用命令。
+3. **运行目录在内存盘（`/tmp` tmpfs）**：占约 76.4MB RAM，重启时服务短暂中断后由 `openbox-ramrestore` 离线恢复；配置保存在 `/overlay/open-box-low/data` 不丢。
+4. **仅适用于 3_6_0-v6 这类低存储低内存设备**：大存储设备请用下方的普通安装命令（`install.sh`）。
+
+---
+
+
 ## 仅仅是个人备份学习，具体请去看原作者。
 
 路由器 / 主机上的一体化透明代理：安装包内置 Open-Box、sing-box 内核、Node 运行时以及完整 GeoSite / GeoIP 数据，安装后通过浏览器完成订阅、节点、分流、DNS 和防火墙设置，不需要手写配置文件。
