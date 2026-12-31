@@ -11,6 +11,15 @@
 curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/install-low-storage.sh | sh
 ```
 
+**3_6_0-v6 专用一键卸载（彻底清理 /overlay 离线包）**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tools-lfre/Open-Box/main/scripts/uninstall-low-storage.sh | sh
+```
+
+- 除官方卸载的全部清理外，还会先停用并删除 `/etc/init.d/openbox-ramrestore`（含 `/etc/rc.d` 自启软链），删除 `/overlay/open-box-low` 中的 32.2MB 离线包与 `.sha256`，摘除 `/opt/open-box -> /tmp/open-box` 软链与 `/tmp/open-box` 内存盘运行目录；默认同时删除 `data/`，需保留配置请用 `curl -fsSL .../uninstall-low-storage.sh | sh -s -- --keep-data`。脚本可重复执行，断网也能完成清理。
+- 补丁版官方 `uninstall.sh` 已同步：直接执行官方卸载脚本时同样会清理低存储残留（不带 `--purge` 时保留 `data/`）。
+
 - 安装 **3_6_0-v6 专用精简包**（32.2MB，解压 76.4MB，SHA256 `4af41ef7b71d4ce2754ad8b4ee6f4b6a2f51b878fcd8a5caeba24246840691d6`）：仅 sing-box 单内核；包与 `.sha256` 持久保存在 `/overlay/open-box-low`，运行目录 `/tmp/open-box`，配置软链 `/overlay/open-box-low/data`，开机由 `/etc/init.d/openbox-ramrestore` 从本地包**离线**恢复，无需联网。
 - 预检按本机锁定：`/overlay ≥ 36MB`、`/tmp ≥ 90MB`、`MemAvailable ≥ 95MB`（可用 `OPENBOX_LOW_MIN_MEM` 覆盖）；不满足时直接拦截，不会白下 55.6MB 完整包。
 - 小脚本请直连 `raw.githubusercontent.com`，不要从 `gh-proxy.com` 拉；脚本内部下载 32.2MB 包时优先直连、失败再回退镜像。
