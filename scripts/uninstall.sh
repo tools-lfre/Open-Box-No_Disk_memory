@@ -640,12 +640,14 @@ if [ "$PLATFORM" = "openwrt" ] && [ "${OPENBOX_FROM_OPKG:-0}" != "1" ]; then
   fi
 fi
 
-# ---------- 不重启 rpcd ----------
-# 以前这里会 /etc/init.d/rpcd restart"让 LuCI 忘掉已删除的页面"。实测代价太大:LuCI 的登录
-# 会话全存在 rpcd 内存里,一重启就全没了 —— 用户正看着"正在卸载",页面突然被踢回 OpenWrt
-# 登录页(用户原话:「卸载过程会退出 openwrt?」)。
-# 而且它并不必要:菜单项来自 /usr/share/luci/menu.d 里那个已经被删掉的 json,配合上面清掉的
-# /tmp/luci-*cache*,刷新一下页面就不见了,不需要重启 rpcd。rpcd 内存里残留的那份 ACL 只授权
-# 读/执行几个已经不存在的文件,留到下次重启也无害。
+# ---------- 让 rpcd 丢掉内存里的 LuCI 菜单/ACL 缓存 ----------
+# 只删 menu.d/acl.d 文件与 /tmp/luci-*cache* 不够:OpenWrt 的 rpcd luci 插件在内存里
+# 缓存了已加载的菜单与 ACL,不重启 rpcd 的话,从 LuCI 页面点卸载、刷新后 Open-Box
+# 菜单/页面仍会残留显示("未运行"),直到重启路由器。所以在 write_status done 之后重启:
+# 进度已经写完,而且 meta.json 已删除,LuCI 页面有"meta.json 没了即成功"的兜底判断,
+# 不受 fs.* 调用短暂失败影响。代价是当前 LuCI 登录会话失效,重新登录即可。
 write_status done ""
+if [ "$PLATFORM" = "openwrt" ] && [ -x /etc/init.d/rpcd ]; then
+  /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+fi
 echo ""
