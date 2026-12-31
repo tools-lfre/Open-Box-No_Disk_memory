@@ -1,14 +1,14 @@
 #!/bin/sh
-# Open-Box v0.1.526 slim 低存储设备一键安装(适用于 /overlay 约 40MB、/tmp tmpfs 180MB+、内存约 117MB 的 OpenWrt/LibWrt)
-# 思路:精简包(排除可选 mihomo 内核,32.3MB)持久保存在 /overlay;运行目录放 /tmp(tmpfs,解压 76.4MB);
-#      配置目录软链回 /overlay;开机由 /etc/init.d/openbox-ramrestore 从本地包离线恢复(无需联网)。
+# Open-Box v0.1.526 slim 3_6_0-v6 专用安装(适用于 /overlay 约 40MB、/tmp tmpfs 180MB+、内存约 117MB 的 OpenWrt/LibWrt)
+# 思路:3_6_0-v6 专用精简包(仅 sing-box 单内核,移除检测/自动更新与内核切换,32.2MB)持久保存在 /overlay;
+#      运行目录放 /tmp(tmpfs,解压 76.4MB);配置目录软链回 /overlay;开机由 /etc/init.d/openbox-ramrestore 从本地包离线恢复(无需联网)。
 # 用法: sh install-low-storage.sh [--restore]
 set -eu
 
 REPO="${OPENBOX_REPO:-tools-lfre/Open-Box}"
 TAG="${OPENBOX_INSTALL_VERSION:-v0.1.526}"
 MIRROR="${OPENBOX_MIRROR_PREFIX:-https://gh-proxy.com}"
-PKG="open-box-${TAG}-linux-arm64-slim.tar.gz"
+PKG="open-box-${TAG}-linux-arm64-slim-360v6.tar.gz"
 PERSIST_DIR="/overlay/open-box-low"
 RUN_DIR="/tmp/open-box"
 RESTORE_ONLY=0
@@ -59,11 +59,14 @@ fi
 [ -e /opt/open-box ] || ln -s "$RUN_DIR" /opt/open-box
 
 if [ "$RESTORE_ONLY" = "0" ]; then
-  log "下载精简包 $PKG (约 32.3MB,仅排除可选 mihomo 内核)..."
+  log "下载 3_6_0-v6 专用精简包 $PKG (约 32.2MB,单内核,无检测/自动更新与内核切换)..."
   fetch "$BASEURL/$PKG" "$PERSIST_DIR/$PKG" || fail "下载失败,请检查镜像或网络"
   log "下载校验文件..."
   fetch "$BASEURL/$PKG.sha256" "$PERSIST_DIR/$PKG.sha256" || fail "下载校验文件失败"
   ( cd "$PERSIST_DIR" && sha256sum -c "$PKG.sha256" ) || fail "SHA256 校验失败,已中止"
+  # 清理旧版 slim 包,避免 /overlay 双份占用约 32MB
+  rm -f "$PERSIST_DIR/open-box-${TAG}-linux-arm64-slim.tar.gz" \
+        "$PERSIST_DIR/open-box-${TAG}-linux-arm64-slim.tar.gz.sha256"
 
   log "获取自有镜像的补丁版安装脚本..."
   if ! fetch "https://raw.githubusercontent.com/$REPO/main/scripts/install.sh" /tmp/open-box-install.sh; then
@@ -82,14 +85,17 @@ fi
 log "配置开机自动恢复..."
 cat > /etc/init.d/openbox-ramrestore <<'EOF'
 #!/bin/sh /etc/rc.common
-# 开机把持久保存在 /overlay 的 Open-Box v0.1.526 slim 精简包恢复到 /tmp(tmpfs)
+# 开机把持久保存在 /overlay 的 Open-Box v0.1.526 slim 3_6_0-v6 专用包恢复到 /tmp(tmpfs)
 START=90
 STOP=10
 start() {
   mkdir -p /tmp/open-box /overlay/open-box-low/data
   [ -e /tmp/open-box/data ] || ln -s /overlay/open-box-low/data /tmp/open-box/data
-  [ -f /overlay/open-box-low/open-box-v0.1.526-linux-arm64-slim.tar.gz ] || return 0
-  tar -xzf /overlay/open-box-low/open-box-v0.1.526-linux-arm64-slim.tar.gz -C /tmp/open-box
+  _pkg=/overlay/open-box-low/open-box-v0.1.526-linux-arm64-slim-360v6.tar.gz
+  # 兼容此前已安装旧 slim 包的设备
+  [ -f "$_pkg" ] || _pkg=/overlay/open-box-low/open-box-v0.1.526-linux-arm64-slim.tar.gz
+  [ -f "$_pkg" ] || return 0
+  tar -xzf "$_pkg" -C /tmp/open-box
   for _f in update.sh uninstall.sh openwrt/bin/open-box debian/bin/open-box \
             openwrt/luci/htdocs/luci-static/resources/view/openbox/main.js \
             debian/systemd/openbox.service debian/systemd/openbox-panel.service; do
