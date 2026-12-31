@@ -66,7 +66,10 @@ if [ "$RESTORE_ONLY" = "0" ]; then
   ( cd "$PERSIST_DIR" && sha256sum -c "$PKG.sha256" ) || fail "SHA256 校验失败,已中止"
 
   log "获取自有镜像的补丁版安装脚本..."
-  fetch "https://raw.githubusercontent.com/$REPO/main/scripts/install.sh" /tmp/open-box-install.sh || fail "获取安装脚本失败"
+  if ! fetch "https://raw.githubusercontent.com/$REPO/main/scripts/install.sh" /tmp/open-box-install.sh; then
+    log "raw 获取失败,回退从自有 Release 资产获取 install.sh..."
+    fetch "$BASEURL/install.sh" /tmp/open-box-install.sh || fail "获取安装脚本失败(raw 与自有 Release 资产均不可达)"
+  fi
   sh -n /tmp/open-box-install.sh || fail "安装脚本语法异常"
   grep -q 'OPENBOX_INSTALL_VERSION="${OPENBOX_INSTALL_VERSION:-v0.1.526}"' /tmp/open-box-install.sh \
     || fail "安装脚本版本锁定不是 v0.1.526(可能命中 CDN 旧缓存),请直连 raw.githubusercontent.com 重试"
